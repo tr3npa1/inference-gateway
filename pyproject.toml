@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "inference-gateway"
+version = "0.1.0"
+description = "An HTTP gateway for inference across heterogeneous model runtimes."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.121.3,<1",
+    # FastAPI 0.165.1 passes positional arguments to the pre-1.46 logging API.
+    "opentelemetry-api>=1.44,<1.46",
+    "pydantic>=2.12.5,<3",
+    "uvicorn>=0.38,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1,<0.29",
+    "pytest>=8.4,<10",
+    "ruff>=0.14,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/inference_gateway"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers --strict-config"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
