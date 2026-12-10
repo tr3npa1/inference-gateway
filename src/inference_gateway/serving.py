@@ -14,7 +14,14 @@ class BackendKind(StrEnum):
     ONNX = "onnx"
     PYTORCH = "pytorch"
     LOCAL_LLM = "local-llm"
-    EDGE_NATIVE = "edge-native"
+
+
+class BackendBusy(Exception):
+    """The deployment has no available execution slot."""
+
+
+class BackendFailure(Exception):
+    """The runtime failed to produce a valid output."""
 
 
 class BackendCapabilities(BaseModel):
@@ -34,8 +41,6 @@ class BackendCapabilities(BaseModel):
 
     @model_validator(mode="after")
     def validate_tensor_limit(self) -> Self:
-        if self.backend == BackendKind.EDGE_NATIVE and self.max_tensor_batch_size != 1:
-            raise ValueError("The edge detector requires tensor batch size 1")
         if self.backend == BackendKind.LOCAL_LLM and self.max_tensor_batch_size is not None:
             raise ValueError("The chat adapter accepts individual conversations")
         if self.max_tensor_batch_size is None and self.backend in (

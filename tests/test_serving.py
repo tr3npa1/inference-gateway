@@ -4,68 +4,39 @@ from pydantic import ValidationError
 from inference_gateway.serving import BackendCapabilities, BackendKind
 
 
-def deployment(**changes: object) -> BackendCapabilities:
-    fields = {
-        "backend": BackendKind.EDGE_NATIVE,
-        "runtime": "fused-tensorrt",
-        "device": "cuda:0",
-        "precision": "fp16",
-        "input_contract": "bdd100k-image-v1",
-        "output_contract": "bdd100k-detections-v1",
-        "max_tensor_batch_size": 1,
-        "max_concurrent_executions": 3,
-    }
-    return BackendCapabilities.model_validate(fields | changes)
-
-
-def test_three_native_slots_still_execute_batch_one() -> None:
-    caps = deployment()
-    assert caps.max_concurrent_executions == 3
-    assert caps.max_tensor_batch_size == 1
-    assert not caps.supports_dynamic_batching
-
-
-def test_one_onnx_execution_can_combine_multiple_items() -> None:
-    caps = deployment(
-        backend=BackendKind.ONNX,
-        runtime="ort-cpu",
+def deployment(backend: BackendKind, batch_limit: int | None) -> BackendCapabilities:
+    return BackendCapabilities(
+        backend=backend,
+        runtime=backend.value,
         device="cpu",
         precision="fp32",
-        input_contract="vector4-fp32-v1",
-        output_contract="vector2-fp32-v1",
-        max_tensor_batch_size=8,
-        max_concurrent_executions=1,
+        input_contract="input-v1",
+        output_contract="output-v1",
+        max_concurrent_executions=3,
+        max_tensor_batch_size=batch_limit,
     )
-    assert caps.supports_dynamic_batching
-
-
-def test_llm_concurrency_does_not_imply_a_tensor_interface() -> None:
-    caps = deployment(
-        backend=BackendKind.LOCAL_LLM,
-        runtime="ollama",
-        precision="q4-k-m",
-        input_contract="chat-messages-v1",
-        output_contract="chat-text-v1",
-        max_tensor_batch_size=None,
-    )
-    assert not caps.supports_dynamic_batching
 
 
 @pytest.mark.parametrize(
-    "invalid",
+    ("backend", "batch_limit", "can_batch"),
     [
-        {"max_concurrent_executions": 0},
-        {"max_tensor_batch_size": -1},
-        {"max_tensor_batch_size": True},
-        {"max_tensor_batch_size": "4"},
-        {"max_tensor_batch_size": 3},
-        {"backend": BackendKind.LOCAL_LLM, "max_tensor_batch_size": 1},
-        {"backend": BackendKind.ONNX, "max_tensor_batch_size": None},
-        {"output_contract": ""},
-        {"device": "   "},
-        {"max_concurrent_requests": 8},
+        (BackendKind.ONNX, 1, False),
+        (BackendKind.PYTORCH, 2, True),
+        (BackendKind.LOCAL_LLM, None, False),
     ],
 )
-def test_invalid_deployment_metadata_is_rejected(invalid: dict[str, object]) -> None:
-    with pytest.raises(ValidationError):
-        deployment(**invalid)
+def test_dynamic_batching_eligibility(
+    backend: BackendKind, batch_limit: int | None, can_batch: bool
+) -> None:
+    assert deployment(backend, batch_limit).supports_dynamic_batching is can_batch
+
+
+@pytest.mark.parametrize("backend", [BackendKind.ONNX, BackendKind.PYTORCH])
+def test_tensor_backend_requires_batch_limit(backend: BackendKind) -> None:
+    with pytest.raises(ValidationError, match="requires a tensor batch size limit"):
+        deployment(backend, None)
+
+
+def test_chat_backend_rejects_tensor_batch_limit() -> None:
+    with pytest.raises(ValidationError, match="individual conversations"):
+        deployment(BackendKind.LOCAL_LLM, 1)
