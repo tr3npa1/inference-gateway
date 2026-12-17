@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError
 
-from inference_gateway.api import APIError, Failure
+from inference_gateway.api import AdminRoute, APIError, Failure
 from inference_gateway.deployments import Deployment
 from inference_gateway.serving import Identifier
 
@@ -33,9 +33,10 @@ class VersionRecord(VersionRegistration):
 
 
 router = APIRouter(
+    route_class=AdminRoute,
     prefix="/v1/models",
     tags=["registry"],
-    responses={s: {"model": Failure} for s in (404, 409, 422, 503)},
+    responses={s: {"model": Failure} for s in (401, 403, 404, 409, 422, 503)},
 )
 
 

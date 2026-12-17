@@ -4,6 +4,12 @@ A model owns a name. Each version records a tensor deployment specification, the
 artifact path, a verified SHA-256 and its measured byte count. Activation selects the default
 version for predictions and persists the selection across worker restarts.
 
+The examples and baseline below assume a trusted loopback-only demo. In each server
+shell set `$env:GATEWAY_ALLOW_ANONYMOUS = "true"` with no access file. Never expose
+that server to other users. For [protected access](../README.md#protected-access),
+send an administrator bearer key on all registry and deployment requests and a tenant
+key on predictions.
+
 ## Local database
 
 Run from the repository root in PowerShell. Use an existing PostgreSQL development database
@@ -73,8 +79,8 @@ same name in the manifest, including while the registered model has no default.
 
 | Request | Result |
 | --- | --- |
-| `GET /v1/models/{model}/deployment` | Current `active_version` and integer `revision`. |
-| `PUT /v1/models/{model}/deployment` | Requires both `active_version` (a string or null) and `expected_revision`. Success returns the persisted state. |
+| `GET /v1/models/{model}/deployment` | Current `active_version`, integer `revision` and `fallback_version` when configured. |
+| `PUT /v1/models/{model}/deployment` | Requires `active_version` (a string or null) and `expected_revision`. Optional `fallback_version` names the approved spare. Success returns the persisted state. |
 | Unknown pin or model | 404 with `version_not_found` or `model_not_found`. |
 | No default for an unpinned prediction | 409 with `no_active_version`. |
 | Stale deployment revision | 409 with `revision_conflict`. Read the latest state before deciding whether to change it. |
@@ -85,6 +91,30 @@ revision leaves it unchanged. Each batch resolves its version once. In-flight re
 their original runner during a switch. Each worker verifies and warms a version on its first
 use, then retains it until shutdown. Size the set of versions exercised to fit worker memory.
 All workers require access to the same immutable artifact bytes under their configured roots.
+
+## Approve a fallback version
+
+Apply migration `0003_fallback_version` before starting the updated workers. Existing models
+keep their current default and revision with fallback disabled. After registering versions
+1 and 2 of the same model, use a deployment PUT to approve version 2 as the spare. In the
+loopback demo, set `$deployment` to the model's deployment URL.
+
+```powershell
+$current = Invoke-RestMethod -Uri $deployment
+$policy = @{active_version = '1'; fallback_version = '2'; expected_revision = $current.revision}
+Invoke-RestMethod -Method Put -Uri $deployment -ContentType application/json -Body ($policy | ConvertTo-Json)
+```
+
+The worker verifies and warms the pair before publishing. Unknown versions return 404.
+A spare without a primary, a repeated version or an incompatible interface returns
+422 `invalid_fallback`. A failed update leaves the previous policy intact. The database
+also requires a distinct version of the same model. Other workers load that exact spare
+on first use. The [fallback rules](architecture.md#fallback-routing) apply to both routes.
+
+The PUT replaces the whole selection. Omitting `fallback_version` or sending null clears
+it. Changing either selection increments the shared revision once. Repeating the same
+pair with the current revision keeps the revision unchanged. After a 409, review the
+new policy before submitting another update.
 
 ## Verify routing and record a CPU baseline
 
@@ -102,7 +132,8 @@ uv run --locked --all-extras ruff format --check .
 uv run --locked --all-extras pytest -q -rs
 ```
 
-Confirm `0002_active_version (head)`, both Ruff checks and a full test run with no skips.
+Confirm `0003_fallback_version (head)` and both Ruff checks. Set `GATEWAY_TEST_REDIS_URL`
+to an isolated Redis instance as well for a full test run with no skips.
 Use a separate fixture directory to preserve any previously registered artifacts.
 For later benchmark runs against the same registrations, reuse these exact files.
 

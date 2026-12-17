@@ -7,7 +7,8 @@ from inference_gateway.deployments import Deployment
 from inference_gateway.serving import BackendBusy
 
 
-def test_cancelled_caller_keeps_slot_until_worker_finishes() -> None:
+@pytest.mark.parametrize(("size", "window_ms"), [(2, 0), (1, 60_000)])
+def test_cancelled_caller_keeps_slot_until_worker_finishes(size: int, window_ms: int) -> None:
     pytest.importorskip("numpy")
     from inference_gateway.tensor import TensorBackend
 
@@ -27,10 +28,11 @@ def test_cancelled_caller_keeps_slot_until_worker_finishes() -> None:
         output_contract="scalar-v1",
         input_shape=(1,),
         output_shape=(1,),
+        max_batch_size=size,
     )
 
     async def exercise() -> None:
-        backend = TensorBackend(spec, run)
+        backend = TensorBackend(spec, run, batch_window_ms=window_ms)
         now = asyncio.get_running_loop().time
         with pytest.raises(TimeoutError):
             await backend.infer([1.0], deadline=now() - 1)

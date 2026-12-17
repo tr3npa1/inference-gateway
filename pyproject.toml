@@ -16,6 +16,7 @@ dependencies = [
     # FastAPI 0.165.1 passes positional arguments to the pre-1.46 logging API.
     "opentelemetry-api>=1.44,<1.46",
     "pydantic>=2.12.5,<3",
+    "redis>=7.4.1,<8",
     "uvicorn>=0.38,<1",
 ]
 
