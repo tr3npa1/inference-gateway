@@ -12,9 +12,10 @@ dist/
 .env.*
 !.env.example
 /artifacts/
-/benchmarks/raw/
+/load_tests/raw/
 *.engine
 *.onnx
 *.pt
+*.pt2
 *.safetensors
 *.log

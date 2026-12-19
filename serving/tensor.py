@@ -1,65 +1,93 @@
-"""One loaded FP32 tensor model, with one bounded execution slot."""
+"""Shared FP32 contract, warmup and execution for both runtimes."""
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
 import logging
 from collections.abc import Callable, Sequence
+from enum import StrEnum
+from math import prod
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from inference_gateway.batching import DynamicBatcher
-from inference_gateway.circuit import CircuitBreaker, CircuitOpen, ExecutionTimeout
-from inference_gateway.deployments import Deployment
-from inference_gateway.serving import BackendBusy, BackendCapabilities, BackendFailure, BackendKind
+from reliability.circuit_breaker import CircuitBreaker, CircuitOpen, ExecutionTimeout
+from serving.batcher import BackendBusy, BackendFailure, DynamicBatcher
+
+if TYPE_CHECKING:
+    import numpy as np
 
 type Runner = Callable[[np.ndarray], np.ndarray]
+type Rows = list[list[float]]
+
+Identifier = Annotated[str, Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9._:-]*$")]
+Capacity = Annotated[int, Field(gt=0, strict=True)]
 
 
-def onnx_runner(spec: Deployment, artifact: Path) -> Runner:
-    import onnxruntime as ort
-
-    provider = "CPUExecutionProvider" if spec.device == "cpu" else "CUDAExecutionProvider"
-    if provider not in ort.get_available_providers():
-        raise ValueError(f"Unavailable ONNX execution provider: {provider}")
-    options = ort.SessionOptions()
-    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    session = ort.InferenceSession(str(artifact), sess_options=options, providers=[provider])
-    if session.get_providers()[0] != provider:
-        raise ValueError(f"ONNX session did not activate {provider}")
-    session.disable_fallback()
-    inputs, outputs = session.get_inputs(), session.get_outputs()
-    if len(inputs) != 1 or len(outputs) != 1:
-        raise ValueError("Tensor serving requires one input and one output")
-    for node, shape in ((inputs[0], spec.input_shape), (outputs[0], spec.output_shape)):
-        dims = node.shape
-        if node.type != "tensor(float)" or dims is None or len(dims) != len(shape) + 1:
-            raise ValueError(f"Unexpected type or rank for {node.name}")
-        if isinstance(dims[0], int) and (dims[0] != 1 or spec.max_batch_size != 1):
-            raise ValueError(f"Incompatible batch dimension for {node.name}")
-        if any(isinstance(d, int) and d != size for d, size in zip(dims[1:], shape, strict=True)):
-            raise ValueError(f"Incompatible sample shape for {node.name}")
-
-    def run(batch: np.ndarray) -> np.ndarray:
-        return session.run([outputs[0].name], {inputs[0].name: batch})[0]
-
-    return run
+class BackendKind(StrEnum):
+    ONNX = "onnx"
+    PYTORCH = "pytorch"
+    LOCAL_LLM = "local-llm"
 
 
-def torch_runner(spec: Deployment, artifact: Path) -> Runner:
-    import torch
+Shape = Annotated[tuple[Capacity, ...], Field(min_length=1, max_length=8)]
+MAX_ITEMS = 64
+MAX_VALUES = 4_194_304
 
-    device = torch.device(spec.device)
-    model = torch.jit.load(str(artifact), map_location=device).eval()
 
-    def run(batch: np.ndarray) -> np.ndarray:
-        with torch.inference_mode():
-            output = model(torch.from_numpy(batch).to(device))
-            return output.detach().cpu().numpy()
+class Deployment(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    return run
+    version: Identifier
+    backend: Literal[BackendKind.ONNX, BackendKind.PYTORCH]
+    artifact: Path
+    device: Literal["cpu", "cuda:0"] = "cpu"
+    input_contract: Identifier
+    output_contract: Identifier
+    input_shape: Shape
+    output_shape: Shape
+    max_batch_size: Annotated[Capacity, Field(le=MAX_ITEMS)] = 1
+    cache_ttl_seconds: int = Field(default=0, strict=True, ge=0, le=2_147_483_647)
+    failure_threshold: Capacity = 3
+    cooldown_seconds: float = Field(default=30, strict=True, gt=0, allow_inf_nan=False)
+    execution_timeout_seconds: float = Field(default=30, strict=True, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_size(self) -> Self:
+        if max(prod(self.input_shape), prod(self.output_shape)) * self.max_batch_size > MAX_VALUES:
+            raise ValueError("Configured tensor batch exceeds the element limit")
+        return self
+
+
+class BackendCapabilities(BaseModel):
+    """Limits of this loaded artifact and runtime configuration."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    backend: BackendKind
+    runtime: Identifier
+    device: Identifier
+    precision: Identifier
+    input_contract: Identifier
+    output_contract: Identifier
+    max_concurrent_executions: Capacity
+    # None for non-tensor APIs, 1 for fixed batch-one models, N for dynamic sizes 1..N.
+    max_tensor_batch_size: Capacity | None
+
+    @model_validator(mode="after")
+    def validate_tensor_limit(self) -> Self:
+        if self.backend == BackendKind.LOCAL_LLM and self.max_tensor_batch_size is not None:
+            raise ValueError("The chat adapter accepts individual conversations")
+        if self.max_tensor_batch_size is None and self.backend != BackendKind.LOCAL_LLM:
+            raise ValueError("A tensor adapter requires a tensor batch size limit")
+        return self
+
+    @property
+    def supports_dynamic_batching(self) -> bool:
+        return (self.max_tensor_batch_size or 0) > 1
 
 
 class TensorBackend:
@@ -83,7 +111,7 @@ class TensorBackend:
                 self._run_batch,
                 spec.max_batch_size,
                 batch_window_ms,
-                queue_batches=2 if queue_batches is None else queue_batches,
+                queue_batches=queue_batches,
             )
         runtime = "torch" if spec.backend == BackendKind.PYTORCH else "ort"
         self.capabilities = BackendCapabilities(
@@ -98,34 +126,25 @@ class TensorBackend:
         )
 
     @classmethod
-    def load(
-        cls,
-        spec: Deployment,
-        artifact: Path,
-        *,
-        batch_window_ms: float = 0,
-        queue_batches: int | None = None,
-    ) -> Self:
-        factory = onnx_runner if spec.backend == BackendKind.ONNX else torch_runner
-        backend = cls(
-            spec,
-            factory(spec, artifact),
-            batch_window_ms=batch_window_ms,
-            queue_batches=queue_batches,
-        )
+    def load(cls, spec: Deployment, artifact: Path, **options) -> Self:
+        import numpy as np
+
+        if spec.backend == BackendKind.ONNX:
+            from serving.onnx_backend import onnx_runner as factory
+        else:
+            from serving.torch_backend import torch_runner as factory
+        backend = cls(spec, factory(spec, artifact), **options)
         for size in sorted({1, spec.max_batch_size}):
             backend._execute(np.zeros((size, *spec.input_shape), dtype=np.float32))
         if spec.cache_ttl_seconds:
             # The registry already verified the digest. Local manifests only supply a path.
-            config = spec.model_dump(
-                mode="json",
-                exclude={
-                    "artifact",
-                    "failure_threshold",
-                    "cooldown_seconds",
-                    "execution_timeout_seconds",
-                },
-            )
+            excluded = {
+                "artifact",
+                "failure_threshold",
+                "cooldown_seconds",
+                "execution_timeout_seconds",
+            }
+            config = spec.model_dump(mode="json", exclude=excluded)
             if "sha256" not in config:
                 with artifact.open("rb") as stream:
                     config["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -136,6 +155,8 @@ class TensorBackend:
         return backend
 
     def _execute(self, batch: np.ndarray) -> np.ndarray:
+        import numpy as np
+
         if self._run is None:
             raise BackendBusy
         output = self._run(batch)
@@ -145,7 +166,9 @@ class TensorBackend:
             raise ValueError("Model produced non-finite values")
         return output
 
-    def _predict(self, items: Sequence[list[float]]) -> list[list[float]]:
+    def _predict(self, items: Sequence[list[float]]) -> Rows:
+        import numpy as np
+
         batch = np.asarray(items, dtype=np.float32).reshape(len(items), *self.spec.input_shape)
         return self._execute(batch).reshape(len(items), -1).tolist()
 
@@ -156,12 +179,19 @@ class TensorBackend:
             self._pending is None and self._breaker.available(asyncio.get_running_loop().time())
         )
 
+    async def execute(self, rows: Rows, deadline: float) -> Rows:
+        if len(rows) == 1:
+            return [await self.infer(rows[0], deadline=deadline)]
+        size = self.spec.max_batch_size
+        outputs = []
+        for start in range(0, len(rows), size):
+            outputs.extend(await self.infer_batch(rows[start : start + size], deadline=deadline))
+        return outputs
+
     async def infer(self, item: list[float], *, deadline: float) -> list[float]:
         return (await self.infer_batch([item], deadline=deadline))[0]
 
-    async def infer_batch(
-        self, items: Sequence[list[float]], *, deadline: float
-    ) -> list[list[float]]:
+    async def infer_batch(self, items: Sequence[list[float]], *, deadline: float) -> Rows:
         loop = asyncio.get_running_loop()
         if deadline <= loop.time():
             raise TimeoutError
@@ -178,7 +208,7 @@ class TensorBackend:
                 raise TimeoutError
             return outputs
 
-    async def _run_batch(self, items: Sequence[list[float]]) -> list[list[float]]:
+    async def _run_batch(self, items: Sequence[list[float]]) -> Rows:
         loop = asyncio.get_running_loop()
         now = loop.time()
         if self._pending is not None and self._breaker.available(now):
@@ -188,9 +218,7 @@ class TensorBackend:
         self._pending = asyncio.create_task(self._watch(items, reply))
         return await reply
 
-    async def _watch(
-        self, items: Sequence[list[float]], reply: asyncio.Future[list[list[float]]]
-    ) -> None:
+    async def _watch(self, items: Sequence[list[float]], reply: asyncio.Future[Rows]) -> None:
         """Observe one physical execution even if the caller stops waiting."""
         loop = asyncio.get_running_loop()
         worker = None

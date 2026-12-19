@@ -5,7 +5,13 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
-from inference_gateway.serving import BackendBusy, BackendFailure
+
+class BackendBusy(Exception):
+    """The deployment has no available execution slot."""
+
+
+class BackendFailure(Exception):
+    """The runtime failed to produce a valid output."""
 
 
 @dataclass(slots=True)
@@ -24,8 +30,10 @@ class DynamicBatcher:
         max_size: int,
         window_ms: float,
         *,
-        queue_batches: int = 2,
+        queue_batches: int | None = None,
     ):
+        if queue_batches is None:
+            queue_batches = 2
         if max_size < 1 or queue_batches < 1:
             raise ValueError("Batch size and queue capacity must be positive")
         self._run = run

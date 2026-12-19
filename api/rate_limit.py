@@ -1,4 +1,4 @@
-"""Server-owned API key policies and shared prediction budgets."""
+"""Server-side tenants and atomic Redis quotas."""
 
 import asyncio
 import hashlib
@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 from typing import Annotated, Self
 
+from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
-from inference_gateway.serving import Identifier
+from api.middleware import APIError
+from serving.tensor import Identifier
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Limit = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
@@ -68,17 +70,31 @@ return {0, 0}
 """
 
 
-async def charge(client: Redis, namespace: str, tenant: Tenant, count: int) -> tuple[int, int]:
-    scope = hashlib.sha256(json.dumps([namespace, tenant.name]).encode()).hexdigest()
-    prefix = f"ig:limits:{{{scope}}}:"
-    async with asyncio.timeout(0.5):
-        reason, remaining_ms = await client.eval(
-            _CHARGE,
-            2,
-            prefix + "requests",
-            prefix + "rows",
-            tenant.requests_per_minute,
-            tenant.rows_per_day,
-            count,
-        )
-    return reason, remaining_ms
+async def admit(request: Request, count: int) -> None:
+    tenant = request.state.tenant
+    if tenant is None:
+        return
+    if count > tenant.rows_per_day:
+        raise APIError(429, "quota_exceeded", "Batch exceeds the daily row quota")
+    state = request.app.state
+    scope = json.dumps([state.settings.limit_namespace, tenant.name]).encode()
+    prefix = "ig:limits:{" + hashlib.sha256(scope).hexdigest() + "}:"
+    try:
+        if state.redis is None:
+            raise RedisError
+        async with asyncio.timeout(0.5):
+            reason, ms = await state.redis.eval(
+                _CHARGE,
+                2,
+                prefix + "requests",
+                prefix + "rows",
+                tenant.requests_per_minute,
+                tenant.rows_per_day,
+                count,
+            )
+    except (RedisError, TimeoutError, OSError) as exc:
+        raise APIError(503, "limits_unavailable", "Cannot verify usage limits") from exc
+    if reason:
+        code = "rate_limited" if reason == 1 else "quota_exceeded"
+        retry = str(max(1, (ms + 999) // 1000))
+        raise APIError(429, code, "Tenant limit reached", {"Retry-After": retry})

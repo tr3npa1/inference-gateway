@@ -12,8 +12,8 @@ from time import perf_counter
 
 import httpx
 
-from inference_gateway.registry import VersionRecord, verify_artifact
-from inference_gateway.tensor import TensorBackend
+from registry.model_registry import VersionRecord, verify_artifact
+from serving.tensor import TensorBackend
 
 
 async def measure(call: Callable[[], Awaitable[list[float]]], warmup: int, count: int) -> dict:
@@ -100,7 +100,7 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, default=Path("artifacts/affine"))
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--requests", type=int, default=100)
-    parser.add_argument("--output", type=Path, default=Path("benchmarks/raw/baseline.json"))
+    parser.add_argument("--output", type=Path, default=Path("load_tests/raw/baseline.json"))
     options = parser.parse_args()
     if options.requests < 1 or options.warmup < 0:
         parser.error("Use at least one request and a nonnegative warmup")

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from redis.asyncio import Redis
 
-    from inference_gateway.tensor import TensorBackend
+    from serving.tensor import TensorBackend
 
 type Rows = list[list[float]]
 

@@ -1,24 +1,30 @@
+import hashlib
 import json
-import subprocess
-import sys
+import os
+from os import getenv
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 
-from inference_gateway.cache import PredictionCache
+from api.main import create_app
+from serving.cache import PredictionCache
 
 
 @pytest.fixture(autouse=True)
 def local_access(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never inherit a developer's real key policy during tests."""
-    monkeypatch.delenv("GATEWAY_ACCESS_FILE", raising=False)
-    monkeypatch.delenv("GATEWAY_REDIS_URL", raising=False)
+    for key in tuple(os.environ):
+        if key.startswith("GATEWAY_") and not key.startswith("GATEWAY_TEST_"):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("GATEWAY_ALLOW_ANONYMOUS", "true")
 
 
 @pytest.fixture
-def memory_cache(monkeypatch: pytest.MonkeyPatch) -> PredictionCache:
+def memory_cache() -> PredictionCache:
     """Share completed writes between requests without requiring a Redis server."""
     saved = {}
     client = Mock()
@@ -40,8 +46,9 @@ def manifest(tmp_path_factory: pytest.TempPathFactory) -> Path:
     for module in ("numpy", "onnx", "onnxruntime", "torch"):
         pytest.importorskip(module)
     directory = tmp_path_factory.mktemp("affine")
-    script = Path(__file__).resolve().parents[1] / "examples" / "prepare_tensor_fixture.py"
-    subprocess.run([sys.executable, str(script), "--output", str(directory)], check=True)
+    from load_tests.prepare_tensor_fixture import prepare
+
+    prepare(directory)
     return directory / "models.json"
 
 
@@ -69,3 +76,58 @@ def fallback_manifest(manifest: Path, tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
     monkeypatch.setenv("GATEWAY_MODEL_MANIFEST", str(path))
     return path
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def pg_model(monkeypatch):
+    url = getenv("GATEWAY_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set GATEWAY_TEST_DATABASE_URL to a migrated test database")
+    monkeypatch.setenv("GATEWAY_DATABASE_URL", url)
+    monkeypatch.delenv("GATEWAY_MODEL_MANIFEST", raising=False)
+    name = f"test-{uuid4().hex}.model"
+    engine = create_engine(url)
+    try:
+        yield name
+    finally:
+        with engine.begin() as conn:
+            params = {"n": name}
+            conn.execute(
+                text("""
+                UPDATE registry_models SET canary=NULL, canary_samples='[]'::jsonb,
+                    active_version=NULL, fallback_version=NULL WHERE name=:n
+            """),
+                params,
+            )
+            conn.execute(text("DELETE FROM registry_versions WHERE model=:n"), params)
+            conn.execute(text("DELETE FROM registry_models WHERE name=:n"), params)
+        engine.dispose()
+
+
+@pytest.fixture
+def register(pg_model, manifest, monkeypatch):
+    """Create two real versions, plus any additional versions needed by this case."""
+    monkeypatch.setenv("GATEWAY_ARTIFACT_ROOT", str(manifest.parent))
+    specs = json.loads(manifest.read_text())
+    base = f"/v1/models/{pg_model}"
+
+    def seed(*, extra=None, active=None, **settings):
+        versions = {"1": {}, "2": {}, **(extra or {})}
+        with TestClient(create_app()) as client:
+            assert client.post("/v1/models", json={"name": pg_model}).status_code == 201
+            for version, changes in versions.items():
+                spec = specs["affine-torch" if version == "2" else "affine"] | settings | changes
+                data = (manifest.parent / spec["artifact"]).read_bytes()
+                spec.update(version=version, sha256=hashlib.sha256(data).hexdigest())
+                assert client.post(base + "/versions", json=spec).status_code == 201
+            if active:
+                initial = {"active_version": active, "expected_revision": 0}
+                assert client.put(base + "/deployment", json=initial).status_code == 200
+        return base
+
+    return seed

@@ -1,4 +1,4 @@
-"""Generate equivalent FP32 ONNX and TorchScript artifacts for local verification."""
+"""Generate equivalent FP32 ONNX and PyTorch models for local use."""
 
 import argparse
 import json
@@ -30,12 +30,14 @@ def prepare(destination: Path) -> None:
         linear = torch.nn.Linear(4, 2, bias=False).eval()
         with torch.no_grad():
             linear.weight.copy_(torch.from_numpy(weights.T.copy()))
-        torch.jit.script(linear).save(str(staging / "affine.pt"))
+        batch = torch.export.Dim("batch", min=1, max=8)
+        program = torch.export.export(linear, (torch.zeros(2, 4),), dynamic_shapes=({0: batch},))
+        torch.export.save(program, staging / "affine.pt2")
 
         deployments = {}
         for name, backend, artifact in (
             ("affine", "onnx", "affine.onnx"),
-            ("affine-torch", "pytorch", "affine.pt"),
+            ("affine-torch", "pytorch", "affine.pt2"),
         ):
             deployments[name] = {
                 "version": "1",
@@ -48,7 +50,7 @@ def prepare(destination: Path) -> None:
                 "max_batch_size": 8,
             }
         (staging / "models.json").write_text(json.dumps(deployments, indent=2) + "\n")
-        for filename in ("affine.onnx", "affine.pt", "models.json"):
+        for filename in ("affine.onnx", "affine.pt2", "models.json"):
             (staging / filename).replace(destination / filename)
 
 
