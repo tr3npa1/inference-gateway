@@ -24,6 +24,15 @@ def local_access(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def request_logs(monkeypatch):
+    entries = []
+    monkeypatch.setattr(
+        "monitoring.tracing.logger.info", lambda line: entries.append(json.loads(line))
+    )
+    return entries
+
+
+@pytest.fixture
 def memory_cache() -> PredictionCache:
     """Share completed writes between requests without requiring a Redis server."""
     saved = {}
@@ -58,7 +67,6 @@ def cached_manifest(manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     spec["artifact"] = str(manifest.parent / spec["artifact"])
     path = tmp_path / "models.json"
     path.write_text(json.dumps({"affine": spec | {"cache_ttl_seconds": 2}, "uncached": spec}))
-    monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
     monkeypatch.setenv("GATEWAY_MODEL_MANIFEST", str(path))
     return path
 
@@ -73,7 +81,6 @@ def fallback_manifest(manifest: Path, tmp_path: Path, monkeypatch: pytest.Monkey
     primary["fallback"] = specs["affine-torch"] | {"version": "2", "max_batch_size": 2}
     path = tmp_path / "fallback.json"
     path.write_text(json.dumps({"affine": primary}))
-    monkeypatch.delenv("GATEWAY_DATABASE_URL", raising=False)
     monkeypatch.setenv("GATEWAY_MODEL_MANIFEST", str(path))
     return path
 
@@ -89,7 +96,6 @@ def pg_model(monkeypatch):
     if not url:
         pytest.skip("Set GATEWAY_TEST_DATABASE_URL to a migrated test database")
     monkeypatch.setenv("GATEWAY_DATABASE_URL", url)
-    monkeypatch.delenv("GATEWAY_MODEL_MANIFEST", raising=False)
     name = f"test-{uuid4().hex}.model"
     engine = create_engine(url)
     try:

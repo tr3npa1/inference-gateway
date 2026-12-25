@@ -237,6 +237,7 @@ source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "opentelemetry-api" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
@@ -260,7 +261,6 @@ torch = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -269,6 +269,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "fastapi", specifier = ">=0.121.3,<1" },
+    { name = "httpx", specifier = ">=0.28.1,<0.29" },
     { name = "numpy", marker = "extra == 'onnx'", specifier = ">=1.26,<3" },
     { name = "numpy", marker = "extra == 'torch'", specifier = ">=1.26,<3" },
     { name = "onnx", marker = "extra == 'fixtures'", specifier = ">=1.17,<2" },
@@ -285,7 +286,6 @@ provides-extras = ["onnx", "torch", "fixtures"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28.1,<0.29" },
     { name = "pytest", specifier = ">=8.4,<10" },
     { name = "ruff", specifier = ">=0.14,<1" },
 ]

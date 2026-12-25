@@ -5,7 +5,6 @@ import os
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
-from os import getenv
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import AsyncMock, Mock
@@ -68,7 +67,36 @@ def test_closed_default_and_invalid_policy_never_enable_anonymous_access(protect
     with TestClient(create_app()) as client:
         assert client.get("/health/live").status_code == 200
         assert client.get("/v1/models").json()["code"] == "access_unconfigured"
+        assert client.get("/metrics").status_code == 503
         assert client.post(URL, json={"input": ROW}).status_code == 503
+
+
+def test_metrics_are_private_bounded_and_local_to_the_app(protected):
+    admin = protected["admin"]
+    with TestClient(create_app()) as client:
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/metrics", headers=protected["alice"]).status_code == 403
+        denied = client.post("/v1/models/private-name/predict", json={"input": ROW})
+        assert denied.status_code == 401
+        scrape = client.get("/metrics", headers=admin)
+        assert scrape.status_code == 200 and scrape.headers["cache-control"] == "no-store"
+        assert scrape.headers["content-type"].startswith("text/plain; version=0.0.4")
+        assert scrape.text == client.get("/metrics", headers=admin).text
+        assert (
+            'gateway_prediction_requests_total{operation="predict",status="401"} 1\n' in scrape.text
+        )
+        for secret in (
+            "private-name",
+            "alice",
+            denied.headers["X-Request-ID"],
+            admin["Authorization"],
+        ):
+            assert secret not in scrape.text
+    with TestClient(create_app()) as other:
+        assert (
+            "gateway_prediction_duration_seconds_count 0\n"
+            in other.get("/metrics", headers=admin).text
+        )
 
 
 def test_authentication_precedes_payload_and_model_lookup(protected):
@@ -85,6 +113,24 @@ def test_authentication_precedes_payload_and_model_lookup(protected):
         assert denied.status_code == 403
         assert client.post(URL, headers=protected["admin"]).status_code == 403
         assert client.post(URL, headers=protected["alice"], json={}).status_code == 422
+
+
+def test_chat_checks_model_permission_and_charges_one_unit(protected, monkeypatch):
+    monkeypatch.setenv("GATEWAY_LLM_NAME", "affine")
+    monkeypatch.setenv("GATEWAY_LLM_MODEL", "local")
+    body = {"messages": [{"role": "user", "content": "one"}, {"role": "user", "content": "two"}]}
+    with TestClient(create_app()) as client:
+        spend = AsyncMock(return_value=(1, 1000))
+        client.app.state.redis.eval = spend
+        url = "/v1/models/affine/chat"
+        assert client.post(url, content=b"{").status_code == 401
+        assert client.post(url, headers=protected["admin"], json=body).status_code == 403
+        denied = client.post("/v1/models/other/chat", headers=protected["alice"], json=body)
+        assert denied.status_code == 403
+        spend.assert_not_awaited()
+        reply = client.post(url, headers=protected["alice"], json=body)
+        assert reply.status_code == 429 and reply.headers["Retry-After"] == "1"
+        assert spend.await_count == 1 and spend.await_args.args[-1] == 1
 
 
 def test_only_admin_can_reach_registry_and_deployment(protected):
@@ -165,11 +211,16 @@ def test_fallback_charges_once_and_keeps_tenant_scope(protected, fallback_manife
             assert spend.await_count == index and spend.await_args.args[-1] == 3
 
 
-def test_redis_limits_are_atomic_across_workers(protected, cached_manifest, monkeypatch):
+@pytest.fixture
+def redis_url():
     url = os.getenv("GATEWAY_TEST_REDIS_URL")
     if not url:
         pytest.skip("Set GATEWAY_TEST_REDIS_URL to a test Redis instance")
-    monkeypatch.setenv("GATEWAY_REDIS_URL", url)
+    return url
+
+
+def test_redis_limits_are_atomic_across_workers(protected, cached_manifest, redis_url, monkeypatch):
+    monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
     namespace = os.environ["GATEWAY_LIMIT_NAMESPACE"]
     scope = hashlib.sha256(json.dumps([namespace, "alice"]).encode()).hexdigest()
     prefix = f"ig:limits:{{{scope}}}:"
@@ -183,7 +234,7 @@ def test_redis_limits_are_atomic_across_workers(protected, cached_manifest, monk
     with (
         TestClient(create_app()) as first,
         TestClient(create_app()) as second,
-        Redis.from_url(url) as db,
+        Redis.from_url(redis_url) as db,
     ):
         assert first.post(URL, headers=alice, json={"input": ROW}).headers["X-Cache"] == "MISS"
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -236,6 +287,10 @@ def test_partial_hits_preserve_positions_and_skip_duplicate_work(
         uncached = client.post("/v1/models/uncached/predict", json={"input": ROW})
         assert uncached.status_code == 200 and "X-Cache" not in uncached.headers
         assert memory_cache.client.mget.await_count == 3
+        metrics = client.get("/metrics").text
+        assert 'gateway_cache_rows_total{outcome="hit"} 2\n' in metrics
+        assert 'gateway_cache_rows_total{outcome="miss"} 3\n' in metrics
+        assert "gateway_batch_size_rows_sum 3\n" in metrics
 
 
 def test_identity_changes_invalidate_saved_rows(cached_manifest, memory_cache):
@@ -288,6 +343,7 @@ def test_unavailable_cache_and_bad_values_do_not_break_inference(cached_manifest
         assert response.headers["X-Cache"] == "MISS"
         assert response.json()["output"] == [5, -1]
         broken.execute.assert_awaited_once()
+        assert 'gateway_cache_rows_total{outcome="bypass"} 1\n' in client.get("/metrics").text
 
 
 def test_failed_batch_does_not_publish_earlier_chunks(cached_manifest, memory_cache, monkeypatch):
@@ -305,11 +361,8 @@ def test_failed_batch_does_not_publish_earlier_chunks(cached_manifest, memory_ca
         assert client.post(URL, json={"input": rows[0]}).headers["X-Cache"] == "MISS"
 
 
-def test_redis_shares_results_until_expiry(cached_manifest, monkeypatch):
-    url = getenv("GATEWAY_TEST_REDIS_URL")
-    if not url:
-        pytest.skip("Set GATEWAY_TEST_REDIS_URL to a test Redis instance")
-    monkeypatch.setenv("GATEWAY_REDIS_URL", url)
+def test_redis_shares_results_until_expiry(cached_manifest, redis_url, monkeypatch):
+    monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
     monkeypatch.setenv("GATEWAY_CACHE_NAMESPACE", uuid4().hex)
     with TestClient(create_app()) as first, TestClient(create_app()) as second:
         assert first.post(URL, json={"input": ROW}).headers["X-Cache"] == "MISS"
@@ -318,3 +371,24 @@ def test_redis_shares_results_until_expiry(cached_manifest, monkeypatch):
         assert shared.json()["output"] == [5, -1]
         time.sleep(2.1)
         assert second.post(URL, json={"input": ROW}).headers["X-Cache"] == "MISS"
+
+
+def test_shared_cache_tracks_deployment_and_rollback(register, redis_url, monkeypatch):
+    base = register(active="1", cache_ttl_seconds=60)
+    deploy = base + "/deployment"
+    monkeypatch.setenv("GATEWAY_REDIS_URL", redis_url)
+    monkeypatch.setenv("GATEWAY_CACHE_NAMESPACE", uuid4().hex)
+
+    def check(worker, expected, cache, **pin):
+        reply = worker.post(base + "/predict", json={"input": ROW, **pin})
+        assert reply.status_code == 200 and reply.headers["X-Cache"] == cache
+        assert reply.json()["execution"]["version"] == expected
+        assert reply.json()["output"] == [5, -1]
+
+    with TestClient(create_app()) as first, TestClient(create_app()) as second:
+        check(first, "1", "MISS")
+        second.put(deploy, json={"active_version": "2", "expected_revision": 1}).raise_for_status()
+        check(first, "2", "MISS")
+        first.post(deploy + "/rollback", json={"expected_revision": 2}).raise_for_status()
+        check(second, "1", "HIT")
+        check(second, "2", "HIT", version="2")

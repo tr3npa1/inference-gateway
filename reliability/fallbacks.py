@@ -7,6 +7,7 @@ from functools import partial
 from fastapi import Request
 
 from api.middleware import APIError
+from monitoring.tracing import step
 from registry.model_registry import record_outcome
 from reliability.circuit_breaker import CircuitOpen, ExecutionTimeout
 from serving.batcher import BackendFailure
@@ -58,8 +59,10 @@ async def infer_rows(
         try:
             result = await backend.execute(items, deadline)
         except (BackendFailure, ExecutionTimeout):
+            state.metrics.canary["failure"] += 1
             await asyncio.to_thread(report, None)
             raise
+        state.metrics.canary["success"] += 1
         await asyncio.to_thread(report, (clock() - started) * 1000)
         return result
 
@@ -67,7 +70,7 @@ async def infer_rows(
         return await compute(rows)
     tenant = request.state.tenant
     outputs, request.state.cache_status = await state.cache.predict(
-        tenant.name if tenant else None, model, backend, rows, deadline, compute
+        tenant.name if tenant else None, model, backend, rows, deadline, compute, state.metrics
     )
     return outputs
 
@@ -76,9 +79,10 @@ async def infer_with_fallback(
     request: Request, model: str, route: ModelRoute, rows: Rows
 ) -> tuple[Rows, TensorBackend]:
     try:
-        outputs = await infer_rows(
-            request, model, route.primary, rows, canary_revision=route.canary_revision
-        )
+        with step("primary", version=route.primary.spec.version):
+            outputs = await infer_rows(
+                request, model, route.primary, rows, canary_revision=route.canary_revision
+            )
     except (BackendFailure, ExecutionTimeout, CircuitOpen):
         if route.fallback is None or not request.app.state.ready:
             raise
@@ -100,5 +104,6 @@ async def infer_with_fallback(
         raise APIError(503, "fallback_unavailable", "Fallback is incompatible")
 
     # Retry the whole valid set once, using the spare's cache, batch limit and breaker.
-    outputs = await infer_rows(request, model, spare, rows)
+    with step("fallback", version=spare.spec.version):
+        outputs = await infer_rows(request, model, spare, rows)
     return outputs, spare

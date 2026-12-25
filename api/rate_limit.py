@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated, Self
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from redis.exceptions import RedisError
 
 from api.middleware import APIError
@@ -17,9 +17,7 @@ Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Limit = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
 
 
-class Tenant(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class Tenant(BaseModel, extra="forbid", frozen=True):
     name: Identifier
     key_sha256: Digest = Field(repr=False)
     models: frozenset[Identifier] = Field(min_length=1)
@@ -27,9 +25,7 @@ class Tenant(BaseModel):
     rows_per_day: Limit
 
 
-class AccessPolicy(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AccessPolicy(BaseModel, extra="forbid", frozen=True):
     admin_sha256: Digest | None = Field(default=None, repr=False)
     tenants: tuple[Tenant, ...] = Field(min_length=1)
 

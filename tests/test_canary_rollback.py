@@ -391,7 +391,7 @@ def test_candidate_accounting_before_fallback_excludes_nonexecution(
         batch = [row, *[[i, 0, 0, 0] for i in range(9)]]
         reply = client.post(url + "-batch", json={"inputs": batch})
         assert reply.headers["X-Cache"] == "PARTIAL" and reports.call_count == 2
-        backend.infer = AsyncMock(
+        backend.infer_batch = AsyncMock(
             side_effect=[
                 BackendBusy(),
                 TimeoutError(),
@@ -408,6 +408,10 @@ def test_candidate_accounting_before_fallback_excludes_nonexecution(
             assert reply.json()["execution"]["fallback_used"]
             assert reports.call_count == count
         assert [call.args[-1] for call in reports.call_args_list[-2:]] == [None, None]
+        metrics = client.get("/metrics").text
+        assert 'gateway_canary_attempts_total{outcome="success"} 2\n' in metrics
+        assert 'gateway_canary_attempts_total{outcome="failure"} 2\n' in metrics
+        assert "gateway_fallbacks_total 3\n" in metrics
 
 
 def test_health_write_outage_does_not_expose_sql_or_replace_prediction(caplog):

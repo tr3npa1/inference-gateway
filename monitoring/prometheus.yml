@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: inference-gateway
+    metrics_path: /metrics
+    # For a protected gateway, mount an admin token file and enable these lines.
+    # authorization:
+    #   credentials_file: /run/secrets/gateway_admin
+    static_configs:
+      - targets: ["127.0.0.1:8000"]

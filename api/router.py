@@ -8,7 +8,7 @@ from threading import Lock
 from typing import Annotated
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import Engine, RowMapping
 
 from api.middleware import AdminRoute, APIError, Failure
@@ -122,16 +122,12 @@ class RegistryRouting:
                 )
                 verify_artifact(self.root, spec)
                 try:
-                    backend = TensorBackend.load(
-                        spec,
-                        self.root / spec.artifact,
-                        **self.options,
-                    )
+                    artifact = self.root / spec.artifact
+                    self.loaded[key] = TensorBackend.load(spec, artifact, **self.options)
                 except ImportError as exc:
                     raise APIError(503, "runtime_unavailable", "Install the model runtime") from exc
                 except Exception as exc:
                     raise APIError(422, "invalid_artifact", "Model warmup failed") from exc
-                self.loaded[key] = backend
             return self.loaded[key]
 
     def drain(self) -> list[TensorBackend]:
@@ -165,8 +161,7 @@ async def resolve(request: Request, model: str, version: str | None) -> ModelRou
     raise APIError(404, "version_not_found", "Unknown model version")
 
 
-class RevisionCheck(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class RevisionCheck(BaseModel, extra="forbid"):
     expected_revision: Annotated[int, Field(strict=True, ge=0)]
 
 
@@ -225,11 +220,8 @@ def put_deployment(model: Name, body: DeploymentChange, request: Request) -> Dep
             raise APIError(422, "invalid_fallback", "Expected a distinct compatible version")
         if candidate and not compatible(primary, pinned(model, candidate)):
             raise APIError(422, "invalid_canary", "Incompatible candidate version")
-    changed = (
-        current.active_version != active
-        or current.fallback_version != spare
-        or current.canary != body.canary
-    )
+    previous = (current.active_version, current.fallback_version, current.canary)
+    changed = previous != (active, spare, body.canary)
     with registry.database(request).begin() as conn:
         row = registry.fetch(
             conn,

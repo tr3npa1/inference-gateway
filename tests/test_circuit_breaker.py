@@ -187,6 +187,9 @@ def test_http_timeout_skips_execution_but_allows_cached_answers(
             denied = client.post(base, json=body)
             assert denied.status_code == 503 and denied.json()["code"] == "circuit_open"
             assert 1 <= int(denied.headers["Retry-After"]) <= 15
+            metrics = client.get("/metrics").text
+            assert 'gateway_executions_total{backend="onnx",outcome="timeout"} 1\n' in metrics
+            assert "gateway_execution_duration_seconds_count 2\n" in metrics
             slow.assert_called_once()
         finally:
             release.set()
@@ -261,13 +264,15 @@ def test_spare_is_rechecked_before_dispatch(fallback_manifest, attribute, change
         primary._predict = Mock(side_effect=ValueError)
         # Same element counts are insufficient if a loaded adapter's interface differs.
         setattr(spare, attribute, getattr(spare, attribute).model_copy(update=change))
-        spare.infer = AsyncMock()
+        spare.infer_batch = AsyncMock()
         response = client.post(URL, json={"input": ROW})
         assert response.status_code == 503 and response.json()["code"] == "fallback_unavailable"
-        spare.infer.assert_not_awaited()
+        spare.infer_batch.assert_not_awaited()
 
 
-def test_fallback_preserves_pins_cache_and_recovery(fallback_manifest, memory_cache, monkeypatch):
+def test_fallback_preserves_pins_cache_and_recovery(
+    fallback_manifest, memory_cache, monkeypatch, request_logs
+):
     with TestClient(create_app()) as client:
         client.app.state.cache = memory_cache
         primary = client.app.state.deployments["affine"].primary
@@ -295,6 +300,11 @@ def test_fallback_preserves_pins_cache_and_recovery(fallback_manifest, memory_ca
         cached = client.post(URL, json=warm)
         assert cached.headers["X-Cache"] == "HIT"
         assert cached.json()["execution"]["fallback_used"] is False
+        assert request_logs[-1]["cache"] == "HIT"
+        assert not any(s["name"] == "execute" for s in request_logs[-1]["steps"])
+        rescued = {s["name"]: s for s in request_logs[1]["steps"]}
+        assert rescued["primary"]["failed"] and rescued["fallback"]["version"] == "2"
+        assert "private error" not in json.dumps(request_logs)
         pinned = client.post(URL, json={"version": "1", "input": ROW})
         assert pinned.status_code == 503 and pinned.json()["code"] == "circuit_open"
         spare = client.post(URL, json={"version": "2", "input": ROW})
@@ -335,9 +345,9 @@ def test_busy_invalid_and_expired_requests_do_not_switch(fallback_manifest, monk
         route = client.app.state.deployments["affine"]
         primary, spare = route.primary, route.fallback
         run = AsyncMock(side_effect=[BackendBusy(), TimeoutError()])
-        monkeypatch.setattr(primary, "infer", run)
+        monkeypatch.setattr(primary, "infer_batch", run)
         other = AsyncMock()
-        monkeypatch.setattr(spare, "infer", other)
+        monkeypatch.setattr(spare, "infer_batch", other)
         assert client.post(URL, json={"input": [1]}).status_code == 422
         assert client.post(URL, json={"version": "9", "input": ROW}).status_code == 404
         assert client.post(URL, json={"input": ROW}).json()["code"] == "backend_busy"
@@ -355,11 +365,11 @@ def test_execution_timeout_uses_remaining_budget(fallback_manifest, monkeypatch)
         primary, spare = route.primary, route.fallback
         monkeypatch.setattr(primary, "_predict", lambda rows: release.wait(5) and [[0, 0]])
         for backend in (primary, spare):
-            monkeypatch.setattr(backend, "infer", AsyncMock(wraps=backend.infer))
+            monkeypatch.setattr(backend, "infer_batch", AsyncMock(wraps=backend.infer_batch))
         try:
             reply = client.post(URL, json={"input": ROW})
             assert reply.json()["execution"]["fallback_used"] and reply.json()["output"] == [5, -1]
-            assert primary.infer.await_args.kwargs == spare.infer.await_args.kwargs
+            assert primary.infer_batch.await_args.kwargs == spare.infer_batch.await_args.kwargs
             assert primary._pending is not None and primary._breaker.state == "open"
         finally:
             release.set()

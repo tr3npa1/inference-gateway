@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -21,8 +21,7 @@ Name = Annotated[Identifier, Field(max_length=128)]
 Limit = Annotated[int, Query(ge=1, le=100)]
 
 
-class ModelName(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class ModelName(BaseModel, extra="forbid"):
     name: Name
 
 
@@ -173,9 +172,7 @@ def get_version(model: Name, version: Name, request: Request) -> VersionRecord:
     )
 
 
-class CanaryPolicy(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CanaryPolicy(BaseModel, extra="forbid", frozen=True):
     version: Name
     percent: int = Field(strict=True, ge=1, le=100)
     window_size: int = Field(default=100, strict=True, ge=2, le=1000)

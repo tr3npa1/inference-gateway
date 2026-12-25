@@ -1,0 +1,122 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_PASSWORD: local-demo
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "gateway"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  gateway:
+    build: .
+    image: &image ${COMPOSE_PROJECT_NAME}-gateway
+    pull_policy: build
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    environment:
+      GATEWAY_DATABASE_URL: &database postgresql+psycopg://postgres:local-demo@db/gateway
+      GATEWAY_REDIS_URL: redis://redis:6379/0
+      GATEWAY_ALLOW_ANONYMOUS: "true"
+      GATEWAY_ARTIFACT_ROOT: /app/artifacts/affine
+      GATEWAY_MODEL_MANIFEST: /app/artifacts/affine/models.json
+      GATEWAY_LLM_BASE_URL: http://ollama:11434/v1
+      GATEWAY_LLM_MODEL:
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    # The same scrape configuration works on the host and in the gateway network.
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_healthy}
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+
+  grafana:
+    image: grafana/grafana:12.4.6
+    depends_on: [prometheus]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    configs:
+      - source: datasource
+        target: /etc/grafana/provisioning/datasources/gateway.yml
+      - source: dashboards
+        target: /etc/grafana/provisioning/dashboards/gateway.yml
+    volumes:
+      - ./monitoring/grafana-dashboard.json:/tmp/source.json:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /tmp/dashboards
+        sed 's/[$]{DS_PROMETHEUS}/gateway-prom/g' /tmp/source.json > /tmp/dashboards/gateway.json
+        exec /run.sh
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: [chat]
+    volumes:
+      - models:/root/.ollama
+
+  checks:
+    profiles: [checks]
+    image: *image
+    pull_policy: never
+    environment:
+      GATEWAY_TEST_DATABASE_URL: *database
+      GATEWAY_TEST_REDIS_URL: redis://redis:6379/1
+    volumes:
+      - ./tests:/app/tests:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        ruff check --no-cache .
+        ruff format --no-cache --check .
+        python -c 'import httpx; r = httpx.post("http://gateway:8000/v1/models/affine/predict", json={"input":[1,2,3,4]}); r.raise_for_status(); assert r.json()["output"] == [5,-1]'
+        pytest -q -rs -p no:cacheprovider --junitxml=/tmp/report.xml
+        python -c 'import xml.etree.ElementTree as ET; assert not ET.parse("/tmp/report.xml").findall(".//skipped"), "Integration checks skipped"'
+
+volumes:
+  data:
+  models:
+
+configs:
+  datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          uid: gateway-prom
+          url: http://gateway:9090
+          isDefault: true
+  dashboards:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: Gateway
+          type: file
+          options:
+            path: /tmp/dashboards

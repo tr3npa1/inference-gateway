@@ -1,0 +1,40 @@
+groups:
+  - name: inference-gateway
+    rules:
+      - alert: GatewayTargetDown
+        expr: up{job="inference-gateway"} == 0 or absent(up{job="inference-gateway"})
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Gateway scrape unavailable. Check targets, connectivity and admin credentials."
+
+      - alert: GatewayHighErrorRate
+        expr: |
+          sum by (job) (rate(gateway_prediction_requests_total{job="inference-gateway",status=~"5.."}[5m]))
+          / sum by (job) (rate(gateway_prediction_duration_seconds_count{job="inference-gateway"}[5m])) > 0.05
+          and sum by (job) (increase(gateway_prediction_duration_seconds_count{job="inference-gateway"}[5m])) >= 100
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Over 5% of predictions return 5xx. Check model failures, timeouts and quota storage."
+
+      - alert: GatewayHighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (rate(gateway_prediction_duration_seconds_bucket{job="inference-gateway"}[5m]))
+          ) > 0.5
+          and sum by (job) (increase(gateway_prediction_duration_seconds_count{job="inference-gateway"}[5m])) >= 100
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Prediction p95 exceeds 500 ms. Compare model time with time to response headers."
+
+      - alert: GatewayCanaryFailures
+        expr: |
+          sum by (job) (rate(gateway_canary_attempts_total{job="inference-gateway",outcome="failure"}[5m]))
+          / sum by (job) (rate(gateway_canary_attempts_total{job="inference-gateway"}[5m])) > 0.10
+          and sum by (job) (increase(gateway_canary_attempts_total{job="inference-gateway"}[5m])) >= 20
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Over 10% of fresh canary attempts fail. Inspect deployment health and fallback traffic."

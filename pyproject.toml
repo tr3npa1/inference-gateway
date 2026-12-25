@@ -13,6 +13,7 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "sqlalchemy>=2.0,<3",
     "fastapi>=0.121.3,<1",
+    "httpx>=0.28.1,<0.29",
     # FastAPI 0.165.1 passes positional arguments to the pre-1.46 logging API.
     "opentelemetry-api>=1.44,<1.46",
     "pydantic>=2.12.5,<3",
@@ -27,13 +28,12 @@ fixtures = ["onnx>=1.17,<2"]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1,<0.29",
     "pytest>=8.4,<10",
     "ruff>=0.14,<1",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["api", "serving", "registry", "reliability", "inference_gateway"]
+packages = ["api", "serving", "registry", "reliability", "monitoring", "inference_gateway"]
 exclude = ["registry/migrations/"]
 
 [tool.pytest.ini_options]
@@ -49,4 +49,4 @@ line-length = 100
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["api", "serving", "registry", "reliability", "inference_gateway"]
+known-first-party = ["api", "serving", "registry", "reliability", "monitoring", "inference_gateway"]

@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
+from monitoring.tracing import request_trace
 from reliability.circuit_breaker import CircuitOpen, ExecutionTimeout
 from serving.batcher import BackendBusy, BackendFailure
 
@@ -81,6 +82,7 @@ class PredictionRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def run(request: Request) -> Response:
+            request.state.operation = self.name
             deadline = request.state.deadline
             async with asyncio.timeout_at(deadline):
                 request.state.tenant = authorize(request, admin=False)
@@ -123,7 +125,7 @@ ERRORS = {
 
 
 async def failure(request: Request, exc: Exception) -> JSONResponse:
-    headers = {"X-Request-ID": request.state.request_id}
+    headers = {"X-Request-ID": request.state.request_id, "X-Trace-ID": request.state.trace_id}
     if isinstance(exc, HTTPException):
         status, message = exc.status_code, str(exc.detail)
         code = exc.code if isinstance(exc, APIError) else "http_error"
@@ -132,6 +134,7 @@ async def failure(request: Request, exc: Exception) -> JSONResponse:
         status, code, message = next(ERRORS[t] for t in type(exc).__mro__ if t in ERRORS)
         if isinstance(exc, CircuitOpen):
             headers["Retry-After"] = str(exc.retry_after)
+    request.state.error_code = code
     body = Failure(request_id=request.state.request_id, code=code, message=message)
     return JSONResponse(body.model_dump(), status_code=status, headers=headers)
 
@@ -140,9 +143,22 @@ def install_api(app: FastAPI, timeout_seconds: float) -> None:
     @app.middleware("http")
     async def identify(request: Request, call_next):
         request.state.request_id = str(uuid4())
-        request.state.deadline = asyncio.get_running_loop().time() + timeout_seconds
-        response = await call_next(request)
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        request.state.deadline = started + timeout_seconds
+        with request_trace(request) as entry:
+            try:
+                response = await call_next(request)
+                entry["status"] = response.status_code
+            except asyncio.CancelledError:
+                entry["status"] = 499
+                raise
+            finally:
+                if operation := getattr(request.state, "operation", None):
+                    app.state.metrics.requests[operation, entry["status"]] += 1
+                    app.state.metrics.request_time.observe(clock() - started)
         response.headers["X-Request-ID"] = request.state.request_id
+        response.headers["X-Trace-ID"] = request.state.trace_id
         if response.status_code == 200 and hasattr(request.state, "cache_status"):
             response.headers["X-Cache"] = request.state.cache_status
         return response

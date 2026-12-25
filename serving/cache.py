@@ -6,18 +6,16 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from math import prod
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from redis.asyncio import Redis
+from redis.asyncio import Redis
 
-    from serving.tensor import TensorBackend
-
-type Rows = list[list[float]]
+from monitoring.metrics import Metrics
+from monitoring.tracing import step
+from serving.tensor import Rows, TensorBackend
 
 
 class PredictionCache:
-    def __init__(self, client: "Redis", namespace: str):
+    def __init__(self, client: Redis, namespace: str):
         self.client = client
         self.namespace = namespace
 
@@ -38,10 +36,11 @@ class PredictionCache:
         self,
         tenant: str | None,
         model: str,
-        backend: "TensorBackend",
+        backend: TensorBackend,
         rows: Rows,
         deadline: float,
         compute: Callable[[Rows], Awaitable[Rows]],
+        metrics: Metrics,
     ) -> tuple[Rows, str]:
         import numpy as np
 
@@ -51,17 +50,24 @@ class PredictionCache:
             for row in rows
         ]
         unique = dict(zip(keys, rows, strict=True))
-        answers = await self._read(list(unique), prod(backend.spec.output_shape), deadline)
+        with step("cache_read", rows=len(unique)) as lookup:
+            answers = await self._read(list(unique), prod(backend.spec.output_shape), deadline)
+            lookup["hits"] = len(answers) if answers is not None else 0
         if answers is None:
+            metrics.cache_rows["bypass"] += len(rows)
             return await compute(rows), "BYPASS"
 
+        hits = sum(key in answers for key in keys)
+        metrics.cache_rows["hit"] += hits
+        metrics.cache_rows["miss"] += len(rows) - hits
         missing = [key for key in unique if key not in answers]
         status = "HIT"
         if missing:
             status = "PARTIAL" if answers else "MISS"
             outputs = await compute([unique[key] for key in missing])
             fresh = dict(zip(missing, outputs, strict=True))
-            await self._write(fresh, backend.spec.cache_ttl_seconds, deadline)
+            with step("cache_write", rows=len(fresh)):
+                await self._write(fresh, backend.spec.cache_ttl_seconds, deadline)
             answers.update(fresh)
         return [answers[key] for key in keys], status
 

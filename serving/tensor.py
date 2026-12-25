@@ -5,15 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 from collections.abc import Callable, Sequence
 from enum import StrEnum
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
+from monitoring.metrics import Metrics
+from monitoring.tracing import step
 from reliability.circuit_breaker import CircuitBreaker, CircuitOpen, ExecutionTimeout
 from serving.batcher import BackendBusy, BackendFailure, DynamicBatcher
 
@@ -38,9 +39,7 @@ MAX_ITEMS = 64
 MAX_VALUES = 4_194_304
 
 
-class Deployment(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class Deployment(BaseModel, extra="forbid", frozen=True):
     version: Identifier
     backend: Literal[BackendKind.ONNX, BackendKind.PYTORCH]
     artifact: Path
@@ -62,10 +61,8 @@ class Deployment(BaseModel):
         return self
 
 
-class BackendCapabilities(BaseModel):
+class BackendCapabilities(BaseModel, extra="forbid", frozen=True):
     """Limits of this loaded artifact and runtime configuration."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     backend: BackendKind
     runtime: Identifier
@@ -98,8 +95,10 @@ class TensorBackend:
         *,
         batch_window_ms: float = 0,
         queue_batches: int | None = None,
+        metrics: Metrics | None = None,
     ):
         self.spec = spec
+        self._metrics = metrics
         self.cache_identity: str | None = None
         self._run: Runner | None = run
         self._closing = False
@@ -180,9 +179,9 @@ class TensorBackend:
         )
 
     async def execute(self, rows: Rows, deadline: float) -> Rows:
-        if len(rows) == 1:
-            return [await self.infer(rows[0], deadline=deadline)]
         size = self.spec.max_batch_size
+        if 0 < len(rows) <= size:
+            return await self.infer_batch(rows, deadline=deadline)
         outputs = []
         for start in range(0, len(rows), size):
             outputs.extend(await self.infer_batch(rows[start : start + size], deadline=deadline))
@@ -192,6 +191,9 @@ class TensorBackend:
         return (await self.infer_batch([item], deadline=deadline))[0]
 
     async def infer_batch(self, items: Sequence[list[float]], *, deadline: float) -> Rows:
+        # The queue checks its own deadline, size and shutdown state. Probes run directly.
+        if self._batcher is not None and self._breaker.state == "closed":
+            return await self._batcher.submit(items, deadline)
         loop = asyncio.get_running_loop()
         if deadline <= loop.time():
             raise TimeoutError
@@ -199,9 +201,6 @@ class TensorBackend:
             raise BackendBusy
         if not 1 <= len(items) <= self.spec.max_batch_size:
             raise ValueError("Batch exceeds deployment capacity")
-        # After a cooldown the first eligible call probes immediately, without collecting peers.
-        if self._batcher is not None and self._breaker.state == "closed":
-            return await self._batcher.submit(items, deadline)
         async with asyncio.timeout_at(deadline):
             outputs = await self._run_batch(items)
             if loop.time() >= deadline:
@@ -215,33 +214,41 @@ class TensorBackend:
             raise BackendBusy
         self._breaker.start(now)
         reply = loop.create_future()
-        self._pending = asyncio.create_task(self._watch(items, reply))
-        return await reply
+        with step("execute", rows=len(items), backend=self.spec.backend.value):
+            self._pending = asyncio.create_task(self._watch(items, reply))
+            return await reply
 
     async def _watch(self, items: Sequence[list[float]], reply: asyncio.Future[Rows]) -> None:
         """Observe one physical execution even if the caller stops waiting."""
         loop = asyncio.get_running_loop()
         worker = None
+        started = loop.time()
+        outcome = "failure"
         try:
-            cutoff = loop.time() + self.spec.execution_timeout_seconds
+            cutoff = started + self.spec.execution_timeout_seconds
             worker = loop.run_in_executor(None, self._predict, items)
             async with asyncio.timeout_at(cutoff):
                 outputs = await asyncio.shield(worker)
             if loop.time() >= cutoff:
                 raise TimeoutError
         except TimeoutError:
+            outcome = "timeout"
             self._failed(reply, ExecutionTimeout())
-            # A timed-out native call still owns the slot. Consume even a racing exception.
-            if worker is not None:
-                await asyncio.gather(worker, return_exceptions=True)
         except Exception:
-            logging.getLogger(__name__).exception("Tensor execution failed")
             self._failed(reply, BackendFailure())
         else:
+            outcome = "success"
             self._breaker.succeed()
             if not reply.done():
                 reply.set_result(outputs)
         finally:
+            if self._metrics is not None:
+                self._metrics.executions[self.spec.backend, outcome] += 1
+                self._metrics.execution_time.observe(loop.time() - started)
+                self._metrics.batch_size.observe(len(items))
+            # Report the timeout immediately but keep the slot until native work stops.
+            if outcome == "timeout" and worker is not None:
+                await asyncio.gather(worker, return_exceptions=True)
             self._pending = None
 
     def _failed(self, reply: asyncio.Future, error: Exception) -> None:

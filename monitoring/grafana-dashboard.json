@@ -1,0 +1,140 @@
+{
+  "__inputs": [
+    {"name":"DS_PROMETHEUS","label":"Prometheus","type":"datasource","pluginId":"prometheus","pluginName":"Prometheus"}
+  ],
+  "uid": "inference-gateway",
+  "title": "Inference Gateway",
+  "description": "Gateway workers across the inference-gateway job. Rates and percentiles use a five-minute window.",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": {"from":"now-30m","to":"now"},
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Targets up",
+      "description": "Share of configured workers that Prometheus can scrape. A missing job has no value.",
+      "gridPos": {"x":0,"y":0,"w":6,"h":4}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"percentunit","decimals":1,"noValue":"—","color":{"mode":"thresholds"},"thresholds":{"mode":"absolute","steps":[{"color":"red","value":null},{"color":"green","value":1}]}},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","textMode":"value","reduceOptions":{"calcs":["lastNotNull"]}},
+      "targets": [
+        {"refId":"A","expr":"avg(up{job=\"inference-gateway\"})","instant":true,"range":false}
+      ]
+    },
+    {
+      "id": 2, "type": "stat", "title": "Firing alerts",
+      "description": "Active gateway alerts. A failed scrape on each worker counts separately.",
+      "gridPos": {"x":6,"y":0,"w":6,"h":4}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","decimals":0,"noValue":"—","color":{"mode":"thresholds"},"thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"red","value":1}]}},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","textMode":"value","reduceOptions":{"calcs":["lastNotNull"]}},
+      "targets": [
+        {"refId":"A","expr":"count(ALERTS{job=\"inference-gateway\",alertname=~\"Gateway.*\",alertstate=\"firing\"}) or (0 * count(up{job=\"inference-gateway\"}))","instant":true,"range":false}
+      ]
+    },
+    {
+      "id": 3, "type": "stat", "title": "HTTP 5xx share",
+      "description": "Five-minute share of prediction responses with server errors. No requests means no ratio.",
+      "gridPos": {"x":12,"y":0,"w":6,"h":4}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"percentunit","decimals":1,"noValue":"—","color":{"mode":"thresholds"},"thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"orange","value":0.05}]}},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","textMode":"value","reduceOptions":{"calcs":["lastNotNull"]}},
+      "targets": [
+        {"refId":"A","expr":"(sum(rate(gateway_prediction_requests_total{job=\"inference-gateway\",status=~\"5..\"}[5m])) or vector(0)) / (sum(rate(gateway_prediction_duration_seconds_count{job=\"inference-gateway\"}[5m])) > 0)","instant":true,"range":false}
+      ]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Cache hit share",
+      "description": "Hits divided by hits plus misses over five minutes. Bypassed rows are excluded.",
+      "gridPos": {"x":18,"y":0,"w":6,"h":4}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"percentunit","decimals":1,"noValue":"—","color":{"mode":"thresholds"},"thresholds":{"mode":"absolute","steps":[{"color":"blue","value":null}]}},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","textMode":"value","reduceOptions":{"calcs":["lastNotNull"]}},
+      "targets": [
+        {"refId":"A","expr":"sum(rate(gateway_cache_rows_total{job=\"inference-gateway\",outcome=\"hit\"}[5m])) / (sum(rate(gateway_cache_rows_total{job=\"inference-gateway\",outcome=~\"hit|miss\"}[5m])) > 0)","instant":true,"range":false}
+      ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Prediction traffic",
+      "description": "Requests per second, including rejected predictions. Error lines are subsets of the total.",
+      "gridPos": {"x":0,"y":4,"w":12,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"reqps","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"All","expr":"sum(rate(gateway_prediction_duration_seconds_count{job=\"inference-gateway\"}[5m]))","range":true},
+        {"refId":"B","legendFormat":"4xx","expr":"(sum(rate(gateway_prediction_requests_total{job=\"inference-gateway\",status=~\"4..\"}[5m])) or 0 * sum(rate(gateway_prediction_duration_seconds_count{job=\"inference-gateway\"}[5m])))","range":true},
+        {"refId":"C","legendFormat":"5xx","expr":"(sum(rate(gateway_prediction_requests_total{job=\"inference-gateway\",status=~\"5..\"}[5m])) or 0 * sum(rate(gateway_prediction_duration_seconds_count{job=\"inference-gateway\"}[5m])))","range":true}
+      ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Prediction latency",
+      "description": "Time to HTTP response headers across all workers, including queueing and fallback. Five-minute histogram estimates.",
+      "gridPos": {"x":12,"y":4,"w":12,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"p50","expr":"histogram_quantile(0.50, sum by (le) (rate(gateway_prediction_duration_seconds_bucket{job=\"inference-gateway\"}[5m])))","range":true},
+        {"refId":"B","legendFormat":"p95","expr":"histogram_quantile(0.95, sum by (le) (rate(gateway_prediction_duration_seconds_bucket{job=\"inference-gateway\"}[5m])))","range":true},
+        {"refId":"C","legendFormat":"p99","expr":"histogram_quantile(0.99, sum by (le) (rate(gateway_prediction_duration_seconds_bucket{job=\"inference-gateway\"}[5m])))","range":true}
+      ]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Model executions",
+      "description": "Physical runs per second by runtime and outcome. Several requests may share one run.",
+      "gridPos": {"x":0,"y":12,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"{{backend}} · {{outcome}}","expr":"sum by (backend, outcome) (rate(gateway_executions_total{job=\"inference-gateway\"}[5m]))","range":true}
+      ]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Model latency",
+      "description": "Time from dispatch to the model outcome or timeout. Excludes the batching queue.",
+      "gridPos": {"x":8,"y":12,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"s","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"p50","expr":"histogram_quantile(0.50, sum by (le) (rate(gateway_execution_duration_seconds_bucket{job=\"inference-gateway\"}[5m])))","range":true},
+        {"refId":"B","legendFormat":"p95","expr":"histogram_quantile(0.95, sum by (le) (rate(gateway_execution_duration_seconds_bucket{job=\"inference-gateway\"}[5m])))","range":true}
+      ]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Rows per execution",
+      "description": "Mean physical batch size. Cache hits and warmup do not reach this counter.",
+      "gridPos": {"x":16,"y":12,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"short","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"Mean rows","expr":"sum(rate(gateway_batch_size_rows_sum{job=\"inference-gateway\"}[5m])) / (sum(rate(gateway_batch_size_rows_count{job=\"inference-gateway\"}[5m])) > 0)","range":true}
+      ]
+    },
+    {
+      "id": 10, "type": "timeseries", "title": "Cache activity",
+      "description": "Valid row lookups per second before deduplication. A bypass means the read failed.",
+      "gridPos": {"x":0,"y":20,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"{{outcome}}","expr":"sum by (outcome) (rate(gateway_cache_rows_total{job=\"inference-gateway\"}[5m]))","range":true}
+      ]
+    },
+    {
+      "id": 11, "type": "timeseries", "title": "Canary health",
+      "description": "Fresh candidate attempts per second before fallback, aggregated across deployments. Check the registry for each rollout decision.",
+      "gridPos": {"x":8,"y":20,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"ops","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"{{outcome}}","expr":"sum by (outcome) (rate(gateway_canary_attempts_total{job=\"inference-gateway\"}[5m]))","range":true}
+      ]
+    },
+    {
+      "id": 12, "type": "timeseries", "title": "Fallback answers",
+      "description": "Requests answered by a spare per second, including cached answers. Compare against canary failures and 5xx responses.",
+      "gridPos": {"x":16,"y":20,"w":8,"h":8}, "datasource": {"type":"prometheus","uid":"${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults":{"unit":"reqps","min":0,"custom":{"fillOpacity":8,"lineWidth":2,"showPoints":"never"}},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom","showLegend":true},"tooltip":{"mode":"multi","sort":"desc"}},
+      "targets": [
+        {"refId":"A","legendFormat":"Spare","expr":"sum(rate(gateway_fallbacks_total{job=\"inference-gateway\"}[5m]))","range":true}
+      ]
+    }
+  ]
+}

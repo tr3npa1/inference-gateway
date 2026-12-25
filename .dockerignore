@@ -1,0 +1,11 @@
+**
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!api/*.py
+!inference_gateway/*.py
+!registry/**/*.py
+!reliability/*.py
+!serving/*.py
+!monitoring/*.py
+!load_tests/prepare_tensor_fixture.py

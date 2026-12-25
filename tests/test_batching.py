@@ -30,15 +30,7 @@ async def test_partial_batch_flushes_on_window_or_urgent_deadline():
 
 @pytest.mark.anyio
 async def test_fifo_capacity_and_cancelled_queued_row():
-    started, release = asyncio.Event(), asyncio.Event()
-    batches = []
-
-    async def run(rows):
-        batches.append(list(rows))
-        started.set()
-        await release.wait()
-        return list(rows)
-
+    started, release, batches, run = blocked_runner()
     batcher = DynamicBatcher(run, 2, 30_000)
     deadline = asyncio.get_running_loop().time() + 60
     async with asyncio.timeout(5):
@@ -60,8 +52,7 @@ async def test_fifo_capacity_and_cancelled_queued_row():
     assert batches == [[[0.0], [1.0]], [[2.0], [3.0]], [[4.0], [5.0]]]
 
 
-@pytest.mark.anyio
-async def test_expired_caller_does_not_cancel_shared_execution():
+def blocked_runner():
     started, release = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -70,6 +61,13 @@ async def test_expired_caller_does_not_cancel_shared_execution():
         started.set()
         await release.wait()
         return list(rows)
+
+    return started, release, calls, run
+
+
+@pytest.mark.anyio
+async def test_expired_caller_does_not_cancel_shared_execution():
+    started, release, calls, run = blocked_runner()
 
     batcher = DynamicBatcher(run, 2, 3)
     now = asyncio.get_running_loop().time
@@ -113,14 +111,7 @@ async def test_failed_execution_reaches_all_callers_and_next_batch_can_run():
 @pytest.mark.parametrize("size,window_ms", [(1, 0), (4, 0), (4, 60_000)])
 @pytest.mark.anyio
 async def test_burst_respects_queue_capacity_and_execution_order(size, window_ms):
-    started, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def run(rows):
-        calls.append(list(rows))
-        started.set()
-        await release.wait()
-        return list(rows)
+    started, release, calls, run = blocked_runner()
 
     queue = DynamicBatcher(run, size, window_ms, queue_batches=3)
     deadline = asyncio.get_running_loop().time() + 120
@@ -159,7 +150,7 @@ def targets(request, manifest, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_concurrent_http_requests_share_real_execution(targets, monkeypatch):
+async def test_concurrent_http_requests_share_real_execution(targets, monkeypatch, request_logs):
     onnx_name, torch_name, torch_version = targets
     calls = []
     original = TensorBackend._predict
@@ -201,7 +192,22 @@ async def test_concurrent_http_requests_share_real_execution(targets, monkeypatc
                     check(client, onnx_name, {"version": "1"}, "onnx", "1", 0),
                     check(client, torch_name, {}, "pytorch", torch_version, 10),
                 )
+            metrics = (await client.get("/metrics")).text
+            assert "gateway_prediction_duration_seconds_count 4\n" in metrics
+            assert "gateway_execution_duration_seconds_count 2\n" in metrics
+            assert 'gateway_batch_size_rows_bucket{le="4"} 0\n' in metrics
+            assert 'gateway_batch_size_rows_bucket{le="8"} 2\n' in metrics
+            assert 'gateway_batch_size_rows_bucket{le="+Inf"} 2\n' in metrics
+            assert "gateway_batch_size_rows_sum 16\n" in metrics
     assert sorted(calls) == [("onnx", list(range(8))), ("pytorch", list(range(10, 18)))]
+    by_backend = {}
+    for entry in request_logs[:4]:
+        steps = {s["name"]: s for s in entry["steps"]}
+        assert steps["queue"]["duration_ms"] >= 0
+        assert steps["execute"]["rows"] == 8
+        by_backend.setdefault(steps["execute"]["backend"], []).append(steps["queue"]["batch_id"])
+    assert len({ids[0] for ids in by_backend.values()}) == 2
+    assert all(len(ids) == 2 and ids[0] == ids[1] for ids in by_backend.values())
 
 
 @pytest.mark.anyio

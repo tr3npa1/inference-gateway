@@ -3,7 +3,10 @@
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import Context
 from dataclasses import dataclass
+
+from monitoring.tracing import Submission, batch_trace
 
 
 class BackendBusy(Exception):
@@ -20,7 +23,7 @@ class _Row:
     flush_at: float
     deadline: float
     reply: asyncio.Future[list[float]]
-    ends_submission: bool = False
+    submission: Submission
 
 
 class DynamicBatcher:
@@ -32,8 +35,7 @@ class DynamicBatcher:
         *,
         queue_batches: int | None = None,
     ):
-        if queue_batches is None:
-            queue_batches = 2
+        queue_batches = 2 if queue_batches is None else queue_batches
         if max_size < 1 or queue_batches < 1:
             raise ValueError("Batch size and queue capacity must be positive")
         self._run = run
@@ -58,8 +60,10 @@ class DynamicBatcher:
             if row.reply.done() or row.deadline <= now:
                 stale = True
                 continue
+            if not self._window and batch and row.submission is not batch[0].submission:
+                break
             batch.append(row)
-            if len(batch) == self._max_size or (self._window == 0 and row.ends_submission):
+            if len(batch) == self._max_size:
                 break
         if stale:
             self._discard_finished(now)
@@ -78,12 +82,15 @@ class DynamicBatcher:
             self._discard_finished(now)
             if len(self._waiting) + len(items) > self._capacity:
                 raise BackendBusy
-        rows = [_Row(item, now + self._window, deadline, loop.create_future()) for item in items]
-        rows[-1].ends_submission = True
+        submission = Submission()
+        rows = [
+            _Row(item, now + self._window, deadline, loop.create_future(), submission)
+            for item in items
+        ]
         self._waiting.extend(rows)
         self._changed.set()
         if self._worker is None:
-            self._worker = asyncio.create_task(self._dispatch())
+            self._worker = asyncio.create_task(self._dispatch(), context=Context())
         try:
             async with asyncio.timeout_at(deadline):
                 outputs = await asyncio.gather(*(row.reply for row in rows))
@@ -116,9 +123,10 @@ class DynamicBatcher:
                 for _ in batch:
                     self._waiting.popleft()
                 try:
-                    outputs = await self._run([row.values for row in batch])
-                    if len(outputs) != len(batch):
-                        raise BackendFailure("Unexpected batch output count")
+                    with batch_trace({row.submission for row in batch}):
+                        outputs = await self._run([row.values for row in batch])
+                        if len(outputs) != len(batch):
+                            raise BackendFailure("Unexpected batch output count")
                 except Exception as exc:
                     for row in batch:
                         if not row.reply.done():
