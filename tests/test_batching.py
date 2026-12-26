@@ -6,8 +6,29 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import create_app
-from serving.batcher import BackendBusy, BackendFailure, DynamicBatcher
+from serving.batcher import BackendBusy, BackendFailure, DynamicBatcher, coalesce
 from serving.tensor import TensorBackend
+
+
+@pytest.mark.anyio
+async def test_shared_read_detaches_before_io_and_survives_one_cancellation():
+    pending = {}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(items):
+        started.set()
+        await release.wait()
+        return list(items)
+
+    first, second = [asyncio.create_task(coalesce(pending, "key", read, {i: None})) for i in (1, 2)]
+    await started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not pending
+    release.set()
+    assert await coalesce(pending, "key", read, {3: None}) == [3]
+    assert await second == [1, 2]
 
 
 @pytest.mark.anyio
@@ -26,6 +47,23 @@ async def test_partial_batch_flushes_on_window_or_urgent_deadline():
     urgent = DynamicBatcher(run, 4, 60_000)
     async with asyncio.timeout(2):
         assert await urgent.submit([[2.0]], loop.time() + 10) == [[2.0]]
+
+
+@pytest.mark.anyio
+async def test_tenant_boundary_flushes_immediately_without_reordering():
+    batches = []
+
+    async def run(rows):
+        batches.append([row[0] for row in rows])
+        return list(rows)
+
+    queue = DynamicBatcher(run, 2, 60_000)
+    deadline = asyncio.get_running_loop().time() + 120
+    async with asyncio.timeout(2):
+        await asyncio.gather(
+            *(queue.submit([[i]], deadline, tenant=t) for i, t in enumerate(("a", "b", "a", "a")))
+        )
+    assert batches == [[0], [1], [2, 3]]
 
 
 @pytest.mark.anyio
@@ -356,10 +394,10 @@ async def test_shutdown_rejects_waiting_rows_before_draining_active_models(targe
             raise RuntimeError("Shutdown did not release the active model")
         return original(backend, rows)
 
-    async def observe(batcher, items, deadline):
+    async def observe(batcher, items, deadline, *, tenant):
         if len(items) == 1:
             queued.set()
-        return await submit(batcher, items, deadline)
+        return await submit(batcher, items, deadline, tenant=tenant)
 
     monkeypatch.setattr(TensorBackend, "_predict", hold)
     monkeypatch.setattr(DynamicBatcher, "submit", observe)

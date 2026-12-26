@@ -1,11 +1,42 @@
+import asyncio
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, current_thread
+from unittest.mock import Mock
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from api.main import create_app
+from api.router import RegistryRouting
+from monitoring.metrics import Metrics
+
+
+@pytest.mark.anyio
+async def test_shared_snapshot_keeps_individual_canary_choices_and_expires():
+    routing = RegistryRouting(Mock(), None, {"metrics": Metrics()})
+    routing.loaded = {("m", "1"): "stable", ("m", "2"): "trial"}
+    row = dict(
+        version="1",
+        candidate="2",
+        percent="20",
+        revision=7,
+        fallback_version="3",
+        trial_spec={},
+        trial_sha="abc",
+    )
+    routing.find = Mock(side_effect=[row, dict(row, version="2", candidate=None)])
+    trial, stable = await asyncio.gather(
+        routing.lookup(None, "m", None, "00000000"),
+        routing.lookup(None, "m", None, "ffffffff"),
+    )
+    routing.find.assert_called_once_with("m", None)
+    assert (trial.primary, trial.canary_revision, trial.fallback) == ("trial", 7, "3")
+    assert (stable.primary, stable.canary_revision) == ("stable", None)
+    promoted = await routing.lookup(None, "m", None, "ffffffff")
+    assert (promoted.primary, promoted.canary_revision) == ("trial", None)
 
 
 def test_registry_disabled_preserves_health():
@@ -14,6 +45,47 @@ def test_registry_disabled_preserves_health():
         result = client.get("/v1/models")
         assert result.status_code == 503
         assert result.json()["code"] == "registry_unavailable"
+
+
+def test_registry_pool_exhaustion_cannot_silently_select_a_local_model(cached_manifest):
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        routing = client.app.state.routing = RegistryRouting(
+            Mock(), None, {"metrics": client.app.state.metrics}
+        )
+        routing.find = Mock(side_effect=[PoolTimeout("private pool details"), None])
+        url = "/v1/models/affine/predict"
+        body = {"input": [1, 2, 3, 4]}
+        busy = client.post(url, json=body)
+        assert busy.status_code == 503 and busy.json()["code"] == "registry_unavailable"
+        assert "private" not in busy.text
+        assert not client.app.state.metrics.executions
+        assert client.post(url, json=body).json()["output"] == [5, -1]
+
+
+def test_lookup_and_inference_use_separate_workers(cached_manifest, monkeypatch):
+    monkeypatch.setenv("GATEWAY_DATABASE_URL", "unused")
+    monkeypatch.setattr("api.main.open_registry", lambda url, resources: None)
+    app = create_app()
+    threads = []
+
+    def find(model, version):
+        threads.append(current_thread())
+        return None
+
+    with TestClient(app) as client:
+        backend = app.state.deployments["uncached"].primary
+        predict = backend._predict
+
+        def run(items):
+            threads.append(current_thread())
+            return predict(items)
+
+        monkeypatch.setattr(app.state.routing, "find", find)
+        monkeypatch.setattr(backend, "_predict", run)
+        reply = client.post("/v1/models/uncached/predict", json={"input": [1, 2, 3, 4]})
+        assert reply.json()["output"] == [5, -1]
+    lookup, model = threads
+    assert lookup is not model and not lookup.is_alive()
 
 
 def test_postgres_version_registration(pg_model, tmp_path, monkeypatch):
@@ -59,6 +131,29 @@ def test_postgres_version_registration(pg_model, tmp_path, monkeypatch):
         rejected = restarted.put(f"{models}/{name}/deployment", json=change)
         assert rejected.status_code == 422 and rejected.json()["code"] == "invalid_artifact"
         assert restarted.get(f"{models}/{name}/deployment").json()["revision"] == 0
+
+
+def test_compare_archive_and_restore_versions(register):
+    base = register(active="1")
+    versions = base + "/versions"
+    with TestClient(create_app()) as client:
+        diff = client.get(versions + "/1/compare/2").json()
+        assert diff["backend"] == ["onnx", "pytorch"] and "input_shape" not in diff
+        change = {"archived": True, "expected_revision": 1}
+        assert client.put(versions + "/1/archive", json=change).status_code == 409
+        path = versions + "/2/archive"
+        assert client.put(path, json=change).json()["revision"] == 2
+        assert client.put(path, json=change).status_code == 409
+        assert client.get(versions).json() == ["1"]
+        assert client.get(versions + "?archived=true").json() == ["2"]
+        assert client.get(versions + "/2").json()["version"] == "2"
+        pin = {"version": "2", "input": [1, 2, 3, 4]}
+        assert client.post(base + "/predict", json=pin).status_code == 404
+        activate = {"active_version": "2", "expected_revision": 2}
+        assert client.put(base + "/deployment", json=activate).status_code == 404
+        restore = {"archived": False, "expected_revision": 2}
+        assert client.put(path, json=restore).json()["revision"] == 3
+        assert client.post(base + "/predict", json=pin).json()["output"] == [5, -1]
 
 
 def test_registered_version_routing(
@@ -162,13 +257,18 @@ def test_registry_fallback_is_revision_checked_and_stable_in_flight(
             }
             stale = client.put(deployment, json=pair | {"expected_revision": 1})
             assert stale.status_code == 409 and stale.json()["code"] == "revision_conflict"
+            archive = base + "/versions/2/archive"
+            change = {"archived": True, "expected_revision": 2}
+            assert client.put(archive, json=change).json()["revision"] == 3
         finally:
             release.set()
         result = pending.result(timeout=15).json()
         assert result["output"] == [5, -1] and result["execution"]["fallback_used"]
         assert result["execution"]["version"] == "2"
         assert client.post(base + "/predict", json=body).json()["code"] == "circuit_open"
-        assert client.put(deployment, json=pair | {"expected_revision": 2}).status_code == 200
+        restore = {"archived": False, "expected_revision": 3}
+        assert client.put(archive, json=restore).json()["revision"] == 4
+        assert client.put(deployment, json=pair | {"expected_revision": 4}).status_code == 200
         pin = client.post(base + "/predict", json=body | {"version": "1"})
         assert pin.status_code == 503 and pin.json()["code"] == "circuit_open"
         batch = client.post(base + "/predict-batch", json={"inputs": [body["input"]] * 2})

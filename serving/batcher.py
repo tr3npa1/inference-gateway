@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from monitoring.tracing import Submission, batch_trace
 
@@ -18,8 +18,42 @@ class BackendFailure(Exception):
 
 
 @dataclass(slots=True)
+class _Group:
+    items: dict = field(default_factory=dict)
+    waiters: int = 0
+    task: asyncio.Task = field(init=False)
+
+
+async def coalesce(pending: dict, key, run, items=None, limit=64):
+    """Share one I/O operation among callers ready in the same event-loop turn."""
+    group = pending.get(key)
+    if group is None or (items and len(group.items) + len(items) > limit):
+        group = pending[key] = _Group(items or {})
+
+        async def dispatch():
+            # Close the group BEFORE reading. Later arrivals require a fresh snapshot.
+            if pending.get(key) is group:
+                del pending[key]
+            return await run(group.items)
+
+        group.task = asyncio.create_task(dispatch(), context=Context())
+    elif items:
+        group.items.update(items)
+    group.waiters += 1
+    try:
+        return await asyncio.shield(group.task)
+    finally:
+        group.waiters -= 1
+        if not group.waiters and not group.task.done():
+            if pending.get(key) is group:
+                del pending[key]
+            group.task.cancel()
+
+
+@dataclass(slots=True)
 class _Row:
     values: list[float]
+    tenant: str | None
     flush_at: float
     deadline: float
     reply: asyncio.Future[list[float]]
@@ -60,7 +94,10 @@ class DynamicBatcher:
             if row.reply.done() or row.deadline <= now:
                 stale = True
                 continue
-            if not self._window and batch and row.submission is not batch[0].submission:
+            if batch and (
+                row.tenant != batch[0].tenant
+                or (not self._window and row.submission is not batch[0].submission)
+            ):
                 break
             batch.append(row)
             if len(batch) == self._max_size:
@@ -69,7 +106,9 @@ class DynamicBatcher:
             self._discard_finished(now)
         return batch
 
-    async def submit(self, items: Sequence[list[float]], deadline: float) -> list[list[float]]:
+    async def submit(
+        self, items: Sequence[list[float]], deadline: float, *, tenant: str | None = None
+    ) -> list[list[float]]:
         loop = asyncio.get_running_loop()
         now = loop.time()
         if now >= deadline:
@@ -84,7 +123,7 @@ class DynamicBatcher:
                 raise BackendBusy
         submission = Submission()
         rows = [
-            _Row(item, now + self._window, deadline, loop.create_future(), submission)
+            _Row(item, tenant, now + self._window, deadline, loop.create_future(), submission)
             for item in items
         ]
         self._waiting.extend(rows)
@@ -93,14 +132,19 @@ class DynamicBatcher:
             self._worker = asyncio.create_task(self._dispatch(), context=Context())
         try:
             async with asyncio.timeout_at(deadline):
-                outputs = await asyncio.gather(*(row.reply for row in rows))
+                if len(rows) == 1:
+                    outputs = [await rows[0].reply]
+                else:
+                    outputs = await asyncio.gather(*(row.reply for row in rows))
                 if loop.time() >= deadline:
                     raise TimeoutError
                 return outputs
-        finally:
+        except BaseException:
+            # A departing caller may have left other rows waiting behind it.
             for row in rows:
                 row.reply.cancel()
             self._changed.set()
+            raise
 
     async def _dispatch(self) -> None:
         loop = asyncio.get_running_loop()
@@ -112,7 +156,8 @@ class DynamicBatcher:
                     break
                 flush_at = batch[0].flush_at
                 earliest = min(row.deadline for row in batch)
-                if len(batch) < self._max_size and now < flush_at < earliest:
+                # Wait only at the tail. A tenant boundary already seals a partial batch.
+                if len(batch) == len(self._waiting) < self._max_size and now < flush_at < earliest:
                     self._changed.clear()
                     try:
                         async with asyncio.timeout_at(flush_at):

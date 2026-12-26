@@ -404,6 +404,12 @@ def test_real_models_match_reference_and_each_other(manifest, monkeypatch):
     parity = []
     with TestClient(create_app()) as client:
         assert client.get("/health/ready").status_code == 200
+        classified = client.post(
+            "/v1/models/classifier/predict-batch",
+            json={"inputs": [[1, 2, 3, 4], [0, 1, 5, 0], [1, 0, 1, 0]]},
+        )
+        assert [r["output"] for r in classified.json()["results"]] == [[0], [1], [0]]
+        assert float(classified.headers["Server-Timing"].removeprefix("gateway;dur=")) >= 0
         for name, kind in (("affine", "onnx"), ("affine-torch", "pytorch")):
             url = f"/v1/models/{name}/predict"
             single = client.post(url, json={"input": rows[0], "version": "1"})

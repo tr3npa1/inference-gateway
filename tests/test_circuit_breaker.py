@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import create_app
+from monitoring.metrics import Metrics
 from reliability.circuit_breaker import CircuitBreaker, CircuitOpen, ExecutionTimeout
 from serving.batcher import BackendBusy, BackendFailure
 from serving.tensor import Deployment, TensorBackend
@@ -114,6 +115,7 @@ async def test_execution_timeout_holds_slot_and_discards_late_success():
         return batch
 
     backend = make_backend(slow, execution_timeout_seconds=0.1)
+    backend._metrics = Metrics()
     deadline = asyncio.get_running_loop().time() + 10
     try:
         with pytest.raises(ExecutionTimeout):
@@ -130,6 +132,7 @@ async def test_execution_timeout_holds_slot_and_discards_late_success():
         release.set()
         await close
         assert backend._breaker.state == "open" and backend._breaker.failures == 1
+        assert backend._metrics.executions == {("onnx", "timeout"): 1}
     finally:
         release.set()
         await backend.aclose()

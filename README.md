@@ -2,9 +2,13 @@
 
 Serve ONNX and PyTorch predictions and optional local chat through FastAPI. A tensor request selects one version, runs its valid rows and reports the actual producer. PostgreSQL manages tensor deployments. Redis shares quotas and optional cached tensor predictions across workers.
 
+## Request path
+
+The gateway authenticates the caller, charges quota and resolves a version before checking the cache. This keeps tenant results and model versions separate. Hits return immediately. Misses enter the selected model’s bounded queue. A failed attempt can use one compatible fallback within the original deadline. The response identifies the actual producer. The gateway records timings, trace IDs and candidate outcomes even when the fallback succeeds.
+
 ## Start the stack
 
-With Docker Compose 2.23.1 or newer, run `docker compose up --build --wait`. The CPU image builds two small models. After PostgreSQL and Redis are healthy, the gateway migrates the database and warms the models. Use the prediction below at port 8000. Open [Prometheus](http://127.0.0.1:9090/targets) or [Grafana](http://127.0.0.1:3000/d/inference-gateway) (initial login `admin` / `admin`). Allow two 15-second scrapes for rates. Prometheus shares the gateway's network so the same loopback target works on the host.
+With Docker Compose 2.23.1 or newer, run `docker compose up --build --wait`. The CPU image builds three small models. After PostgreSQL and Redis are healthy, the gateway migrates the database and warms the models. Use the prediction below at port 8000. Open [Prometheus](http://127.0.0.1:9090/targets) or [Grafana](http://127.0.0.1:3000/d/inference-gateway) (initial login `admin` / `admin`). Allow two 15-second scrapes for rates. Prometheus shares the gateway's network so the same loopback target works on the host.
 
 This local stack publishes only on loopback and enables anonymous access, including administration. Use it on a trusted machine. Keep real credentials and artifacts outside the build context. `docker compose down` stops the stack and retains the database and downloaded models.
 
@@ -39,6 +43,8 @@ In a second terminal, send one row. Both `affine` (ONNX) and `affine-torch` (PyT
 $base = 'http://127.0.0.1:8000/v1/models/affine'
 Invoke-RestMethod "$base/predict" -Method Post -ContentType application/json -Body '{"input":[1,2,3,4]}'
 ```
+
+Use `classifier` in place of `affine` to return `[0]`, the index of the larger score. The two-class ONNX fixture compares `x0 + 2*x1` with `x2 - x3`. Ties go to class 0. It measures serving overhead, with no claim about model accuracy.
 
 Use `POST /v1/models/{model}/predict-batch` with `{"inputs":[[1,2,3,4],[1]]}` for ordered results. The second item gets an individual shape error. Limits are 64 rows and 4,194,304 elements per input or output batch. Pass `"version":"1"` to pin either endpoint. A pin bypasses canary routing and fallback.
 
@@ -85,6 +91,8 @@ Model routes are closed by default. Set environment variables in the server proc
 
 Send the original token in `Authorization: Bearer <token>` over TLS. The admin manages the registry. Tenants predict only on allowed models. Redis charges one request and all submitted rows before lookup, including cache hits. Retries consume no extra quota. Use distinct limit and cache namespaces for separate environments.
 
+Each version has one FIFO queue per worker. Only adjacent rows from the same authenticated tenant can share a model call. A tenant change dispatches a partial batch immediately. The queue capacity and circuit breaker are still shared. Enable dynamic batching and row caching only for models that process rows independently.
+
 ## Register and deploy
 
 Set `GATEWAY_DATABASE_URL` to a `postgresql+psycopg://user:password@host/database` URL and `GATEWAY_ARTIFACT_ROOT` to a trusted, immutable model directory. Run `uv run --locked --all-extras alembic upgrade head` before startup. Migrations in `registry/migrations/` are the schema history. A registered name takes precedence over the local manifest.
@@ -94,10 +102,14 @@ Set `GATEWAY_DATABASE_URL` to a `postgresql+psycopg://user:password@host/databas
 3. Read `GET /v1/models/affine/deployment`, then `PUT` the complete policy to that URL with its current revision. For example, once versions 1, 2 and 3 exist, use the following policy.
 
 ```json
-{"active_version":"1","canary":{"version":"2","percent":25},"fallback_version":"3","expected_revision":0}
+{"active_version":"1","canary":{"version":"2","percent":25,"stable_error_percent":1,"min_samples":100},"fallback_version":"3","expected_revision":0}
 ```
 
-Version 2 gets about 25% of unpinned requests. The default window keeps 100 candidate outcomes. After 20 samples, two or more failures exceeding 10% of samples stop the split. Set `max_p95_ms` for a latency guard. Read `GET …/deployment/health` for the window and last rollback. Send `POST …/deployment/rollback` with `{"expected_revision":1}` using the latest revision to stop a canary or restore a previous stable version. A stale write returns 409.
+Version 2 gets approximately 25% of unpinned requests. Supply a measured stable error rate in percent to enable rollback at **+2 percentage points**. The example fixes the baseline at 1%. Two failures in 100 leave the canary running, three stop the split. The gateway never estimates the stable rate from candidate traffic.
+
+By default the window holds 100 candidate outcomes and evaluation starts at 20. Both error guards require at least two failures. The independent absolute cap defaults to strictly over 10%. Set `max_p95_ms` for a latency guard. Inspect `GET ./deployment/health` or send `POST ./deployment/rollback` with the current `{"expected_revision":1}` to stop a split or restore the previous stable model. Stale changes return 409.
+
+Under `/v1/models/{model}`, use `GET /versions/1/compare/2` for changed fields as ordered pairs. To retire an unused version, send `PUT /versions/3/archive` with `{"archived":true,"expected_revision":4}` using the latest revision. Active, candidate, fallback and previous stable versions are protected. A change advances the revision. New pins exclude archived versions, while an in-flight request keeps its chosen spare. List retired versions with `GET /versions?archived=true` and restore one by setting `archived` to false.
 
 Export new PyTorch models in evaluation mode with `torch.export` and save them as `.pt2`. Give the batch dimension the full configured range. Existing TorchScript files use the legacy loader and may emit a deprecation warning. Register an export as a new version to preserve the original digest.
 
@@ -108,10 +120,14 @@ Export new PyTorch models in evaluation mode with `torch.export` and save them a
 | `api/` | Authenticates, enforces quotas and chooses a version once. Disallowed keys return 401/403, exhausted quota 429 and unavailable quota storage 503. |
 | `serving/` | Each loaded version runs one calculation at a time per worker. Set `GATEWAY_BATCH_WINDOW_MS` above zero to group rows. `GATEWAY_QUEUE_BATCHES` sets waiting capacity in batches or enables a queue with a zero window. A full queue returns 503. |
 | `serving/cache.py` | Set `cache_ttl_seconds` above zero only for deterministic, independent rows. Cache entries are tenant and model specific. Redis read failures bypass caching. |
-| `reliability/` | Three consecutive failures open a version's circuit for 30 seconds by default. One probe can reopen traffic. Execution failure, execution timeout or an open circuit allows one compatible spare within `GATEWAY_TIMEOUT_SECONDS` (default 30). |
+| `reliability/` | Three consecutive failures open a version's circuit for 30 seconds by default. After cooldown, one half-open probe restores traffic on success or restarts cooldown on failure. Execution failure, execution timeout or an open circuit allows one compatible spare within `GATEWAY_TIMEOUT_SECONDS` (default 30). |
 | `registry/` | Records candidate outcomes before fallback. A rescued request can still trigger rollback. Health reporting failures leave the prediction intact. |
 
-A failed execution returns 502, an open circuit 503 and an expired deadline 504 when no recovery succeeds. Match errors to responses using `X-Request-ID`.
+Each worker reserves five threads for prediction lookups. Requests for the same model and pin that are ready together share one PostgreSQL read. The group closes before the query starts. Each caller chooses its own canary bucket, and the next group reads fresh deployment state. Only an absent registry name permits a local route.
+
+Redis reads and writes can also share a round trip within one tenant, model and artifact identity. Each request keeps its own deadline and quota charge. A failed cache read falls back to computation. Registry outages and pool timeouts return 503 `registry_unavailable`. Failed quota checks return 503 `limits_unavailable` before cache access.
+
+A failed execution returns 502, an open circuit 503 and an expired deadline 504 when no recovery succeeds. Match errors to responses using `X-Request-ID`. The `Server-Timing` header reports gateway time to response headers in milliseconds.
 
 ## Following a request
 
@@ -158,15 +174,71 @@ Prometheus evaluates [four rules](monitoring/alerts.yml) every 15 seconds. The l
 
 Inspect **Alerts** in Prometheus for pending and firing rules. Grafana shows the firing count. A candidate can fail while its spare returns 200. Check the deployment health endpoint for the per-model rollback decision. Rules only report conditions. External notifications require a separately configured Alertmanager.
 
-## Checks and CPU baseline
+## Measured CPU performance
+
+On 26 December 2026, six CPU replicas served **83,854 valid responses at 1,047 requests/s** with a pooled p95 of **17.23 ms**. All eight 10-second windows exceeded 1,000 valid responses/s. These short runs measure gateway overhead on small models. They do not establish sustained production capacity or chat throughput.
+
+### HTTP throughput across six replicas
+
+Locust 2.37.14 sent one row per POST directly to the replicas over a Docker network on Windows 11. Docker had 12 logical CPUs and 7.73 GiB of memory. The replicas shared PostgreSQL and Redis, with anonymous access, a 4 ms batching window and a combined limit of 128 in-flight requests. The registry was empty, so requests checked PostgreSQL and then used local models.
+
+| Workload | Sent/s | Valid/s | Valid responses | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ONNX | 1,049.30 | 1,048.38 | 20,986 | 15.13 | 17.08 |
+| PyTorch | 1,048.95 | 1,048.05 | 20,979 | 16.79 | 18.67 |
+| ONNX, mixed cache | 1,047.65 | 1,046.64 | 20,953 | 17.05 | 23.03 |
+| PyTorch, mixed cache | 1,046.80 | 1,045.76 | 20,936 | 18.15 | 24.90 |
+
+Each row pools two 10-second windows after two seconds of warmup per window. The generator targeted 1,050 requests/s across all replicas and missed 146 of 84,000 scheduled arrivals. All sent requests succeeded. The mixed workloads recorded 20,946 Redis hits, 20,943 misses and zero bypasses. Valid/s includes time to finish outstanding requests. Percentiles use the nearest rank of the pooled samples.
+
+### Classifier latency on one worker
+
+At 100 requests/s, the ONNX classifier returned all 8,000 expected labels across both modes and both repeats. The cache profile cycled four primed keys. All 4,000 cached replies carried `X-Cache: HIT` and matched the Redis hit counters.
+
+| Window | Uncached p95, runs 1 / 2 | Cache-hit p95, runs 1 / 2 |
+| --- | ---: | ---: |
+| 0 ms | 3.22 / 3.27 ms | 3.16 / 3.14 ms |
+| 4 ms | 7.41 / 7.57 ms | 3.10 / 3.14 ms |
+
+At this rate, arrivals were usually 10 ms apart. Waiting 4 ms added latency without combining rows. A cache hit skipped the queue. At 10 requests/s all 400 uncached calls succeeded.
+
+### What batching buys under load
+
+The Windows in-process comparison kept the model, queue and concurrency fixed. Each wave had 32 independent one-row calls. After five warmup waves, each pass measured 100 waves. The order was 0, 4, 4, 0 ms, giving 6,400 checked outputs per mode per backend. This isolates model serving from HTTP, PostgreSQL and Redis.
+
+| Backend | Single requests/s | Batched requests/s | Gain |
+| --- | ---: | ---: | ---: |
+| ONNX Runtime | 3,994.70 | 22,856.89 | 5.72× |
+| PyTorch export | 2,881.15 | 17,663.21 | 6.13× |
+
+One HTTP worker **saturated** at the 1,000 requests/s target. With a 4 ms window, the worker averaged about 7.9 rows per execution, but its queue still filled. The client sent 699–725 requests/s depending on the case. Compare valid throughput together with rejections.
+
+| Backend | Valid/s at 0 ms | Valid/s at 4 ms | Rejected at 4 ms |
+| --- | ---: | ---: | ---: |
+| ONNX | 32.35 | 263.29 | 9,209 / 14,507 |
+| PyTorch | 20.81 | 189.83 | 10,159 / 13,982 |
+
+### Failure and recovery
+
+In a separate one-batch queue exercise, 11 of 12 concurrent requests received a busy response. A follow-up succeeded 522 ms after the burst began. With required services stopped, the gateway returned 503. The first valid response followed the Redis restart command by 397 ms and the PostgreSQL restart command by 410 ms. These are individual observations.
+
+## Reproduce the results
 
 Run `uv run --locked --all-extras ruff check .`, `uv run --locked --all-extras ruff format --check .` and `uv run --locked --all-extras pytest -q -rs`. Set `GATEWAY_TEST_DATABASE_URL` to a migrated disposable database and `GATEWAY_TEST_REDIS_URL` to an isolated Redis instance to include integration cases.
 
-The original Windows CPU run used five warmups and 100 sequential requests per path. Times are milliseconds for a four-value input. These are historical measurements.
+After the [local setup](#local-demo-without-docker), run the first two commands for the in-process comparison. The last two commands build disposable Docker stacks for the 20 single-worker and eight six-replica HTTP cases. They run Locust in a container.
 
-| Backend | Direct p50 | HTTP p50 | HTTP p95 | HTTP p99 |
-| --- | ---: | ---: | ---: | ---: |
-| ONNX Runtime | 0.19 | 6.35 | 7.30 | 7.64 |
-| TorchScript | 0.21 | 6.59 | 7.23 | 7.90 |
+```powershell
+uv run --locked --all-extras python -m load_tests.baseline --capacity --model affine
+uv run --locked --all-extras python -m load_tests.baseline --capacity --model affine-torch
+python -m load_tests.benchmark --goals --seconds 10 --repeats 2
+python -m load_tests.benchmark --goals --workers 6 --seconds 10 --repeats 2
+```
 
-To repeat locally, register CPU versions 1 and 2 as above in an anonymous loopback instance with the fixture directory as its artifact root. Run `uv run --locked --all-extras python -m load_tests.baseline --model affine`. Raw samples go to `load_tests/raw/`.
+Omit `--goals` on one worker for the full 48-case matrix at 10, 100 and 1,000 target requests/s. Use `--workers 4` alone for a separate 1,000 requests/s scaling run. The affine models share weights, a maximum batch of eight and 32 waiting places. Mixed-cache runs alternate primed and unique inputs with a 300-second TTL. Repeats reverse the window order and use fresh cache namespaces.
+
+Each run writes `summary.csv`, configuration, machine details and raw JSONL samples to a new folder under `load_tests/raw/`.
+
+- Compare `sent_rps` with `ok_rps`, `busy` and `skipped`. The generator counts delayed starts and exhausted client slots separately. Percentiles exclude busy responses. Incorrect predictions and unexpected errors invalidate the run.
+- Use `runs`, `rows_per_run` and `worker_requests` to check physical executions and traffic distribution. The classifier’s `hit_p95_ms` uses confirmed cache hits only. Cache timeouts and other read errors explain bypassed rows.
+- Compare `registry_calls`, `cache_read_calls` and `cache_write_calls` with eligible requests. Each shared read or write counts once. CPU seconds and resident memory sum across replicas. Individual memory peaks can occur at different times.

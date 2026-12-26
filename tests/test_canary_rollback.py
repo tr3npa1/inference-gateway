@@ -194,6 +194,26 @@ def test_failures_masked_by_fallback_roll_back_across_workers(catalog):
         assert reason["from_version"] == "2" and reason["to_version"] == "1"
 
 
+def test_two_point_regression_rolls_back_at_the_boundary(catalog):
+    url = catalog + "/deployment"
+    policy = rollout(stable_error_percent=1, min_samples=100, window_size=100)
+    with TestClient(create_app()) as client:
+        client.put(url, json=policy).raise_for_status()
+        name = catalog.split("/")[-1]
+        candidate = client.app.state.routing.pinned(name, "2")
+        for _ in range(98):
+            client.post(catalog + "/predict", json={"input": ROW}).raise_for_status()
+        candidate._predict = Mock(side_effect=ValueError)
+        for _ in range(2):
+            assert client.post(catalog + "/predict", json={"input": ROW}).status_code == 502
+        assert client.get(url + "/health").json()["window"]["error_percent"] == 2
+        assert client.post(catalog + "/predict", json={"input": ROW}).status_code == 502
+        health = client.get(url + "/health").json()
+        assert health["canary"] is None and health["active_version"] == "1"
+        assert health["last_rollback"]["window"]["error_percent"] == 3
+        assert health["last_rollback"]["reason"] == "error_rate"
+
+
 def test_slow_successes_roll_back_after_minimum(catalog):
     deploy = catalog + "/deployment"
     name = catalog.split("/")[-1]
@@ -336,6 +356,7 @@ def test_concurrent_candidate_failures_trigger_one_rollback(catalog):
         {"window_size": 1001},
         {"max_error_percent": -1},
         {"max_error_percent": 101},
+        {"stable_error_percent": -1},
         {"max_p95_ms": 0},
         {"max_p95_ms": float("inf")},
     ],
@@ -346,6 +367,10 @@ def test_bad_health_limits_fail_validation(options):
 
 
 def test_error_window_requires_minimum_and_multiple_failures():
+    relative = CanaryPolicy(version="2", percent=10, stable_error_percent=1)
+    assert evaluate(relative, [None] * 2 + [5] * 98) is None
+    assert evaluate(relative, [None] * 3 + [5] * 97) == "error_rate"
+    assert evaluate(relative, [None] + [5] * 19) is None
     policy = CanaryPolicy(version="2", percent=10, min_samples=4, max_error_percent=40)
     assert evaluate(policy, [None, None, None]) is None
     assert evaluate(policy, [None, None, 2, 4, 6]) is None  # exactly 40%
@@ -375,7 +400,7 @@ def test_candidate_accounting_before_fallback_excludes_nonexecution(
         backend, spare = state.deployments["affine"].primary, state.deployments["affine"].fallback
         state.cache = memory_cache
         state.routing = Mock()
-        state.routing.find.return_value = ModelRoute(backend, spare, canary_revision=7)
+        state.routing.lookup = AsyncMock(return_value=ModelRoute(backend, spare, canary_revision=7))
         reports = Mock()
         monkeypatch.setattr("reliability.fallbacks.record_outcome", reports)
         url = "/v1/models/affine/predict"

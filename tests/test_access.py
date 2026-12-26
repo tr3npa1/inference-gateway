@@ -10,12 +10,14 @@ from threading import Barrier
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from redis import Redis
 from redis.exceptions import ConnectionError
 
 from api.main import create_app
+from monitoring.metrics import Metrics
 
 URL = "/v1/models/affine/predict"
 ROW = [1, 2, 3, 4]
@@ -81,7 +83,13 @@ def test_metrics_are_private_bounded_and_local_to_the_app(protected):
         scrape = client.get("/metrics", headers=admin)
         assert scrape.status_code == 200 and scrape.headers["cache-control"] == "no-store"
         assert scrape.headers["content-type"].startswith("text/plain; version=0.0.4")
-        assert scrape.text == client.get("/metrics", headers=admin).text
+
+        # Scraping consumes CPU and memory but cannot count as a prediction.
+        def counters(response):
+            return [s for s in response.text.splitlines() if "gateway_process_" not in s]
+
+        assert "gateway_process_cpu_seconds_total " in scrape.text
+        assert counters(scrape) == counters(client.get("/metrics", headers=admin))
         assert (
             'gateway_prediction_requests_total{operation="predict",status="401"} 1\n' in scrape.text
         )
@@ -194,6 +202,33 @@ def test_same_row_stays_private_even_with_spoofed_tenant_header(
             assert response.json()["output"] == [5, -1]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("other,expected", [("alice", [9, 9]), ("bob", [2, 7])])
+async def test_only_the_same_tenant_can_share_a_calculation(
+    protected, manifest, monkeypatch, request_logs, other, expected
+):
+    monkeypatch.setenv("GATEWAY_MODEL_MANIFEST", str(manifest))
+    monkeypatch.setenv("GATEWAY_BATCH_WINDOW_MS", "100")
+    app = create_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        app.state.redis.eval = AsyncMock(return_value=(0, 0))
+        # A model that uses its batch total makes any mixed-tenant execution visible.
+        backend = app.state.deployments["affine"].primary
+        backend._predict = lambda rows: [[sum(r[0] for r in rows), 0]] * len(rows)
+
+        async def predict(user, value):
+            headers = protected[user] | {"X-Tenant-ID": "alice"}
+            reply = await client.post(URL, headers=headers, json={"input": [value, 0, 0, 0]})
+            return reply.json()["output"][0]
+
+        assert await asyncio.gather(predict("alice", 2), predict(other, 7)) == expected
+        assert app.state.redis.eval.await_count == 2
+        assert all(name not in json.dumps(request_logs) for name in protected)
+
+
 def test_fallback_charges_once_and_keeps_tenant_scope(protected, fallback_manifest, memory_cache):
     with TestClient(create_app()) as client:
         client.app.state.cache = memory_cache
@@ -293,6 +328,32 @@ def test_partial_hits_preserve_positions_and_skip_duplicate_work(
         assert "gateway_batch_size_rows_sum 3\n" in metrics
 
 
+@pytest.mark.anyio
+async def test_cache_groups_only_compatible_reads_and_writes(memory_cache):
+    metrics = Metrics()
+    backend = Mock(cache_identity="v1")
+    backend.spec.output_shape = [1]
+    backend.spec.cache_ttl_seconds = 30
+    deadline = asyncio.get_running_loop().time() + 5
+
+    async def predict(tenant, value):
+        async def compute(rows):
+            return [[value + (10 if tenant == "bob" else 0)]]
+
+        return await memory_cache.predict(
+            tenant, "m", backend, [[value]], deadline, compute, metrics
+        )
+
+    for status in ("MISS", "HIT"):
+        replies = await asyncio.gather(predict("alice", 1), predict("alice", 2), predict("bob", 1))
+        assert replies == [([[n]], status) for n in (1, 2, 11)]
+    assert metrics.io_calls["cache_read"] == memory_cache.client.mget.await_count == 4
+    assert metrics.io_calls["cache_write"] == 2
+    assert memory_cache.client.pipeline.call_count == memory_cache.client.set.await_count == 1
+    assert memory_cache.client.set.await_args.kwargs == {"ex": 30}
+    assert not memory_cache.pending
+
+
 def test_identity_changes_invalidate_saved_rows(cached_manifest, memory_cache):
     import onnx
 
@@ -334,16 +395,19 @@ def test_unavailable_cache_and_bad_values_do_not_break_inference(cached_manifest
         response = client.post(URL, json={"input": ROW})
         assert response.headers["X-Cache"] == "BYPASS"
         assert response.json()["output"] == [5, -1]
+        memory_cache.client.mget.side_effect = ConnectionError("private endpoint")
+        assert client.post(URL, json={"input": ROW}).headers["X-Cache"] == "BYPASS"
         memory_cache.client.mget.side_effect = [[bytes(40)]]
-        broken = Mock()
-        broken.execute = AsyncMock(side_effect=ConnectionError)
-        memory_cache.client.pipeline.side_effect = None
-        memory_cache.client.pipeline.return_value = broken
+        memory_cache.client.set.side_effect = ConnectionError
         response = client.post(URL, json={"input": ROW})
         assert response.headers["X-Cache"] == "MISS"
         assert response.json()["output"] == [5, -1]
-        broken.execute.assert_awaited_once()
-        assert 'gateway_cache_rows_total{outcome="bypass"} 1\n' in client.get("/metrics").text
+        memory_cache.client.set.assert_awaited_once()
+        metrics = client.get("/metrics").text
+        assert 'gateway_cache_rows_total{outcome="bypass"} 2\n' in metrics
+        assert 'gateway_cache_read_failures_total{outcome="timeout"} 1\n' in metrics
+        assert 'gateway_cache_read_failures_total{outcome="error"} 1\n' in metrics
+        assert "private endpoint" not in metrics
 
 
 def test_failed_batch_does_not_publish_earlier_chunks(cached_manifest, memory_cache, monkeypatch):
@@ -358,6 +422,7 @@ def test_failed_batch_does_not_publish_earlier_chunks(cached_manifest, memory_ca
             )
             assert client.post(URL + "-batch", json={"inputs": rows}).status_code == 502
         memory_cache.client.pipeline.assert_not_called()
+        memory_cache.client.set.assert_not_awaited()
         assert client.post(URL, json={"input": rows[0]}).headers["X-Cache"] == "MISS"
 
 

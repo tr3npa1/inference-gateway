@@ -11,8 +11,11 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from monitoring.tracing import request_trace
 from reliability.circuit_breaker import CircuitOpen, ExecutionTimeout
@@ -112,8 +115,10 @@ class PredictionRoute(APIRoute):
 
 
 # Register concrete exception types so unrelated programming errors still propagate to logs.
+REGISTRY_UNAVAILABLE = (503, "registry_unavailable", "Model registry is unavailable")
 ERRORS = {
-    OperationalError: (503, "registry_unavailable", "Model registry is unavailable"),
+    OperationalError: REGISTRY_UNAVAILABLE,
+    PoolTimeout: REGISTRY_UNAVAILABLE,
     RequestValidationError: (422, "invalid_request", "Request does not match the API schema"),
     BackendBusy: (503, "backend_busy", "Deployment is at capacity"),
     BackendFailure: (502, "backend_failure", "Model execution failed"),
@@ -139,29 +144,51 @@ async def failure(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(body.model_dump(), status_code=status, headers=headers)
 
 
-def install_api(app: FastAPI, timeout_seconds: float) -> None:
-    @app.middleware("http")
-    async def identify(request: Request, call_next):
-        request.state.request_id = str(uuid4())
+def identify(inner: ASGIApp, timeout_seconds: float) -> ASGIApp:
+    """Observe the response start directly, without a second stream for the body."""
+
+    async def handle(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await inner(scope, receive, send)
+        request = Request(scope)
+        state = request.state
+        state.request_id = str(uuid4())
         clock = asyncio.get_running_loop().time
         started = clock()
-        request.state.deadline = started + timeout_seconds
+        state.deadline = started + timeout_seconds
+        elapsed = None
+
+        async def respond(message: Message) -> None:
+            nonlocal elapsed
+            if message["type"] == "http.response.start":
+                elapsed = clock() - started
+                entry["status"] = message["status"]
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = state.request_id
+                headers["X-Trace-ID"] = state.trace_id
+                headers["Server-Timing"] = f"gateway;dur={elapsed * 1000:.3f}"
+                if message["status"] == 200 and hasattr(state, "cache_status"):
+                    headers["X-Cache"] = state.cache_status
+            await send(message)
+
         with request_trace(request) as entry:
             try:
-                response = await call_next(request)
-                entry["status"] = response.status_code
+                await inner(scope, receive, respond)
             except asyncio.CancelledError:
                 entry["status"] = 499
                 raise
             finally:
-                if operation := getattr(request.state, "operation", None):
-                    app.state.metrics.requests[operation, entry["status"]] += 1
-                    app.state.metrics.request_time.observe(clock() - started)
-        response.headers["X-Request-ID"] = request.state.request_id
-        response.headers["X-Trace-ID"] = request.state.trace_id
-        if response.status_code == 200 and hasattr(request.state, "cache_status"):
-            response.headers["X-Cache"] = request.state.cache_status
-        return response
+                if operation := getattr(state, "operation", None):
+                    metrics = request.app.state.metrics
+                    metrics.requests[operation, entry["status"]] += 1
+                    metrics.request_time.observe(
+                        elapsed if elapsed is not None else clock() - started
+                    )
 
+    return handle
+
+
+def install_api(app: FastAPI, timeout_seconds: float) -> None:
+    app.add_middleware(identify, timeout_seconds=timeout_seconds)
     for error in (*ERRORS, HTTPException):
         app.add_exception_handler(error, failure)

@@ -1,4 +1,4 @@
-"""Measure warm, serial predictions for the public affine fixture on localhost."""
+"""Measure serial HTTP overhead or saturated in-process serving on the affine fixtures."""
 
 import argparse
 import asyncio
@@ -13,7 +13,38 @@ from time import perf_counter
 import httpx
 
 from registry.model_registry import VersionRecord, verify_artifact
-from serving.tensor import TensorBackend
+from serving.tensor import Deployment, TensorBackend
+
+
+async def capacity(root: Path, model: str):
+    """Keep the same queue, artifact and 32 concurrent one-row calls in both modes."""
+    spec = Deployment.model_validate(json.loads((root / "models.json").read_text())[model])
+    rows = [[i, 2, 3, 4] for i in range(32)]
+    expected = [[i + 4, -1] for i in range(32)]
+    totals = {0: 0.0, 4: 0.0}
+    for window in (0, 4, 4, 0):
+        backend = TensorBackend.load(
+            spec, root / spec.artifact, batch_window_ms=window, queue_batches=4
+        )
+        try:
+            for wave in range(105):
+                if wave == 5:
+                    start = perf_counter()
+                deadline = asyncio.get_running_loop().time() + 30
+                outputs = await asyncio.gather(
+                    *(backend.infer(row, deadline=deadline) for row in rows)
+                )
+                if outputs != expected:
+                    raise RuntimeError("Invalid capacity result")
+            totals[window] += perf_counter() - start
+        finally:
+            await backend.aclose()
+    rates = {ms: 2 * 100 * len(rows) / elapsed for ms, elapsed in totals.items()}
+    print(
+        f"{model} in process, 6400 per mode. 0 ms {rates[0]:.2f}/s, 4 ms {rates[4]:.2f}/s, "
+        f"batching {rates[4] / rates[0]:.2f}x"
+    )
+    return rates[4] / rates[0]
 
 
 async def measure(call: Callable[[], Awaitable[list[float]]], warmup: int, count: int) -> dict:
@@ -96,6 +127,7 @@ async def run(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--capacity", action="store_true", help="Compare dynamic batching locally")
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--root", type=Path, default=Path("artifacts/affine"))
     parser.add_argument("--warmup", type=int, default=5)
@@ -104,4 +136,9 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.requests < 1 or options.warmup < 0:
         parser.error("Use at least one request and a nonnegative warmup")
-    asyncio.run(run(options))
+    if options.capacity:
+        if options.model not in ("affine", "affine-torch"):
+            parser.error("Use affine or affine-torch for the in-process comparison")
+        asyncio.run(capacity(options.root, options.model))
+    else:
+        asyncio.run(run(options))

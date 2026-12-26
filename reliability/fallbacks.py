@@ -46,18 +46,20 @@ async def infer_rows(
 ) -> Rows:
     state = request.app.state
     deadline = request.state.deadline
+    tenant = request.state.tenant
+    name = tenant.name if tenant else None
 
     async def compute(items: Rows) -> Rows:
         # Time only fresh work, once per candidate request, even across several chunks.
         if canary_revision is None or state.routing is None:
-            return await backend.execute(items, deadline)
+            return await backend.execute(items, deadline, tenant=name)
         report = partial(
             record_outcome, state.routing.engine, model, canary_revision, backend.spec.version
         )
         clock = asyncio.get_running_loop().time
         started = clock()
         try:
-            result = await backend.execute(items, deadline)
+            result = await backend.execute(items, deadline, tenant=name)
         except (BackendFailure, ExecutionTimeout):
             state.metrics.canary["failure"] += 1
             await asyncio.to_thread(report, None)
@@ -68,9 +70,8 @@ async def infer_rows(
 
     if state.cache is None or backend.cache_identity is None:
         return await compute(rows)
-    tenant = request.state.tenant
     outputs, request.state.cache_status = await state.cache.predict(
-        tenant.name if tenant else None, model, backend, rows, deadline, compute, state.metrics
+        name, model, backend, rows, deadline, compute, state.metrics
     )
     return outputs
 
@@ -95,7 +96,7 @@ async def infer_with_fallback(
     if isinstance(spare, str):
         routing = request.app.state.routing
         try:
-            spare = await asyncio.to_thread(routing.pinned, model, spare)
+            spare = await asyncio.to_thread(routing.pinned, model, spare, in_flight=True)
         except APIError as exc:
             raise APIError(503, "fallback_unavailable", "Fallback is unavailable") from exc
         if not request.app.state.ready:

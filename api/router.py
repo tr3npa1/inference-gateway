@@ -1,20 +1,27 @@
 """Choose one route for an entire request. The registry takes precedence over local files."""
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
-from typing import Annotated
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, TypeAdapter
-from sqlalchemy import Engine, RowMapping
+from sqlalchemy import Engine, RowMapping, text
 
 from api.middleware import AdminRoute, APIError, Failure
 from registry import model_registry as registry
-from registry.model_registry import CanaryPolicy, DeploymentHealth, Name, verify_artifact
+from registry.model_registry import (
+    CanaryPolicy,
+    DeploymentHealth,
+    Name,
+    RevisionCheck,
+    verify_artifact,
+)
 from reliability.fallbacks import ModelRoute, compatible
+from serving.batcher import coalesce
 from serving.tensor import Deployment, Identifier, TensorBackend
 
 
@@ -60,55 +67,73 @@ class RegistryRouting:
     loaded: dict[tuple[str, str], TensorBackend] = field(default_factory=dict, init=False)
     lock: Lock = field(default_factory=Lock, init=False)
     closed: bool = field(default=False, init=False)
+    pending: dict = field(default_factory=dict, init=False)
+
+    # Parse once. Each SELECT gets a fresh view without a separate BEGIN and ROLLBACK.
+    _query = text("""
+        SELECT v.version, v.spec, v.sha256, m.fallback_version, m.revision,
+               m.canary ->> 'percent' AS percent, c.version AS candidate,
+               c.spec AS trial_spec, c.sha256 AS trial_sha
+        FROM registry_models AS m
+        LEFT JOIN registry_versions AS v ON v.model = m.name
+            AND v.version = COALESCE(CAST(:pin AS text), m.active_version)
+            AND (NOT v.archived OR :in_flight)
+        LEFT JOIN registry_versions AS c ON c.model = m.name
+            AND CAST(:pin AS text) IS NULL AND c.version = m.candidate_version
+        WHERE m.name = :model
+    """)
 
     def find(
-        self, model: str, version: str | None, *, request_id: str | None = None
-    ) -> ModelRoute | None:
-        # Pins and administrative lookups never enter the weighted split.
-        bucket = request_bucket(request_id) if version is None and request_id else 100
+        self, model: str, version: str | None, *, in_flight: bool = False
+    ) -> RowMapping | None:
+        params = dict(model=model, pin=version, in_flight=in_flight)
         with self.engine.connect() as conn:
-            row = registry.fetch(
-                conn,
-                """
-                    SELECT v.version, v.spec, v.sha256, m.fallback_version,
-                           m.candidate_version, m.revision
-                    FROM registry_models AS m
-                    LEFT JOIN registry_versions AS v ON v.model = m.name
-                    AND v.version = COALESCE(CAST(:pin AS text),
-                        CASE WHEN :bucket < (m.canary ->> 'percent')::integer
-                             THEN m.candidate_version ELSE m.active_version END)
-                    WHERE m.name = :model
-                """,
-                model=model,
-                pin=version,
-                bucket=bucket,
-            )
+            conn.execution_options(isolation_level="AUTOCOMMIT")
+            return conn.execute(self._query, params).mappings().one_or_none()
+
+    async def lookup(
+        self, pool, model: str, version: str | None, request_id: str
+    ) -> ModelRoute | None:
+        loop = asyncio.get_running_loop()
+
+        async def snapshot(_):
+            self.options["metrics"].io_calls["registry"] += 1
+            return await loop.run_in_executor(pool, self.find, model, version)
+
+        row = await coalesce(self.pending, (model, version), snapshot)
         if row is None:
             return None
         if row["version"] is None:
             if version is None:
                 raise APIError(409, "no_active_version", "Model has no active version")
             raise APIError(404, "version_not_found", "Unknown model version")
-        # Snapshot both choices together. A later edit cannot redirect an in-flight retry.
         spare = row["fallback_version"] if version is None else None
-        candidate = version is None and row["version"] == row["candidate_version"]
-        revision = row["revision"] if candidate else None
-        try:
-            primary = self._load(model, row)
-        except APIError as exc:
-            if candidate and exc.code in ("invalid_artifact", "runtime_unavailable"):
-                registry.record_outcome(self.engine, model, revision, row["version"], None)
+        revision = None
+        if row["candidate"] and request_bucket(request_id) < int(row["percent"]):
+            revision = row["revision"]
+            row = dict(version=row["candidate"], spec=row["trial_spec"], sha256=row["trial_sha"])
+        primary = self.loaded.get((model, row["version"]))
+        if primary is None:
+            try:
+                primary = await loop.run_in_executor(pool, self._load, model, row)
+            except APIError as exc:
+                if revision is None or exc.code not in ("invalid_artifact", "runtime_unavailable"):
+                    raise
+                await asyncio.to_thread(
+                    registry.record_outcome, self.engine, model, revision, row["version"], None
+                )
                 raise APIError(503, "candidate_unavailable", "Candidate failed to load") from exc
-            raise
         return ModelRoute(primary, spare, revision)
 
-    def pinned(self, model: str, version: str) -> TensorBackend:
-        route = self.find(model, version)
-        if route is None:
+    def pinned(self, model: str, version: str, *, in_flight: bool = False) -> TensorBackend:
+        row = self.find(model, version, in_flight=in_flight)
+        if row is None:
             raise APIError(404, "model_not_found", "Unknown model")
-        return route.primary
+        if row["version"] is None:
+            raise APIError(404, "version_not_found", "Unknown model version")
+        return self._load(model, row)
 
-    def _load(self, model: str, row: RowMapping) -> TensorBackend:
+    def _load(self, model: str, row: Mapping) -> TensorBackend:
         key = (model, row["version"])
         cached = self.loaded.get(key)
         if cached is not None:
@@ -143,9 +168,7 @@ async def resolve(request: Request, model: str, version: str | None) -> ModelRou
     if not state.ready:
         raise APIError(503, "unavailable", "Gateway is unavailable")
     if state.routing:
-        route = await asyncio.to_thread(
-            state.routing.find, model, version, request_id=request.state.request_id
-        )
+        route = await state.routing.lookup(state.lookups, model, version, request.state.request_id)
         if not state.ready:
             raise APIError(503, "unavailable", "Gateway is shutting down")
         if route:
@@ -159,10 +182,6 @@ async def resolve(request: Request, model: str, version: str | None) -> ModelRou
         if backend and version == backend.spec.version:
             return ModelRoute(backend)
     raise APIError(404, "version_not_found", "Unknown model version")
-
-
-class RevisionCheck(BaseModel, extra="forbid"):
-    expected_revision: Annotated[int, Field(strict=True, ge=0)]
 
 
 class DeploymentChange(RevisionCheck):

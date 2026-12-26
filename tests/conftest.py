@@ -38,6 +38,7 @@ def memory_cache() -> PredictionCache:
     saved = {}
     client = Mock()
     client.mget = AsyncMock(side_effect=lambda keys: [saved.get(key) for key in keys])
+    client.set = AsyncMock(side_effect=lambda key, value, ex: saved.update({key: value}))
 
     def pipeline(*, transaction):
         writes = {}

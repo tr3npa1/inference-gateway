@@ -102,7 +102,7 @@ class TensorBackend:
         self.cache_identity: str | None = None
         self._run: Runner | None = run
         self._closing = False
-        self._pending: asyncio.Task[None] | None = None
+        self._pending: asyncio.Future[Rows] | None = None
         self._breaker = CircuitBreaker(spec.failure_threshold, spec.cooldown_seconds)
         self._batcher = None
         if queue_batches is not None or (batch_window_ms > 0 and spec.max_batch_size > 1):
@@ -178,22 +178,25 @@ class TensorBackend:
             self._pending is None and self._breaker.available(asyncio.get_running_loop().time())
         )
 
-    async def execute(self, rows: Rows, deadline: float) -> Rows:
+    async def execute(self, rows: Rows, deadline: float, *, tenant: str | None = None) -> Rows:
         size = self.spec.max_batch_size
         if 0 < len(rows) <= size:
-            return await self.infer_batch(rows, deadline=deadline)
+            return await self.infer_batch(rows, deadline=deadline, tenant=tenant)
         outputs = []
         for start in range(0, len(rows), size):
-            outputs.extend(await self.infer_batch(rows[start : start + size], deadline=deadline))
+            chunk = rows[start : start + size]
+            outputs.extend(await self.infer_batch(chunk, deadline=deadline, tenant=tenant))
         return outputs
 
     async def infer(self, item: list[float], *, deadline: float) -> list[float]:
         return (await self.infer_batch([item], deadline=deadline))[0]
 
-    async def infer_batch(self, items: Sequence[list[float]], *, deadline: float) -> Rows:
+    async def infer_batch(
+        self, items: Sequence[list[float]], *, deadline: float, tenant: str | None = None
+    ) -> Rows:
         # The queue checks its own deadline, size and shutdown state. Probes run directly.
         if self._batcher is not None and self._breaker.state == "closed":
-            return await self._batcher.submit(items, deadline)
+            return await self._batcher.submit(items, deadline, tenant=tenant)
         loop = asyncio.get_running_loop()
         if deadline <= loop.time():
             raise TimeoutError
@@ -214,42 +217,43 @@ class TensorBackend:
             raise BackendBusy
         self._breaker.start(now)
         reply = loop.create_future()
-        with step("execute", rows=len(items), backend=self.spec.backend.value):
-            self._pending = asyncio.create_task(self._watch(items, reply))
-            return await reply
+        cutoff = now + self.spec.execution_timeout_seconds
 
-    async def _watch(self, items: Sequence[list[float]], reply: asyncio.Future[Rows]) -> None:
-        """Observe one physical execution even if the caller stops waiting."""
-        loop = asyncio.get_running_loop()
-        worker = None
-        started = loop.time()
-        outcome = "failure"
-        try:
-            cutoff = started + self.spec.execution_timeout_seconds
-            worker = loop.run_in_executor(None, self._predict, items)
-            async with asyncio.timeout_at(cutoff):
-                outputs = await asyncio.shield(worker)
-            if loop.time() >= cutoff:
-                raise TimeoutError
-        except TimeoutError:
-            outcome = "timeout"
-            self._failed(reply, ExecutionTimeout())
-        except Exception:
-            self._failed(reply, BackendFailure())
-        else:
-            outcome = "success"
-            self._breaker.succeed()
-            if not reply.done():
-                reply.set_result(outputs)
-        finally:
+        def finish(worker: asyncio.Future[Rows] | None = None) -> None:
+            # The timer can answer first. Only native completion releases the slot.
+            error = None
+            if worker is not None:
+                self._pending = None
+                error = worker.exception() if not worker.cancelled() else BackendFailure()
+                if timer.cancelled():
+                    return  # Late result consumed. The timeout already counted.
+            timer.cancel()
+            ended = loop.time()
+            if worker is None or ended >= cutoff or isinstance(error, TimeoutError):
+                outcome = "timeout"
+                self._failed(reply, ExecutionTimeout())
+            elif error is not None:
+                outcome = "failure"
+                self._failed(reply, BackendFailure())
+            else:
+                outcome = "success"
+                self._breaker.succeed()
+                if not reply.done():
+                    reply.set_result(worker.result())
             if self._metrics is not None:
                 self._metrics.executions[self.spec.backend, outcome] += 1
-                self._metrics.execution_time.observe(loop.time() - started)
+                self._metrics.execution_time.observe(ended - now)
                 self._metrics.batch_size.observe(len(items))
-            # Report the timeout immediately but keep the slot until native work stops.
-            if outcome == "timeout" and worker is not None:
-                await asyncio.gather(worker, return_exceptions=True)
-            self._pending = None
+
+        with step("execute", rows=len(items), backend=self.spec.backend.value):
+            try:
+                self._pending = loop.run_in_executor(None, self._predict, items)
+            except RuntimeError:
+                self._failed(reply, BackendFailure())
+                return await reply
+            timer = loop.call_at(cutoff, finish)
+            self._pending.add_done_callback(finish)
+            return await reply
 
     def _failed(self, reply: asyncio.Future, error: Exception) -> None:
         now = asyncio.get_running_loop().time()

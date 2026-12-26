@@ -1,4 +1,4 @@
-"""Generate equivalent FP32 ONNX and PyTorch models for local use."""
+"""Generate equivalent FP32 scorers and a two-class ONNX classifier for local use."""
 
 import argparse
 import json
@@ -27,6 +27,20 @@ def prepare(destination: Path) -> None:
         onnx.checker.check_model(model)
         onnx.save(model, staging / "affine.onnx")
 
+        # Return the index of the larger score, using the gateway's FP32 wire format.
+        graph.name = "classifier"
+        graph.node[0].output[0] = "scores"
+        graph.node.extend(
+            [
+                helper.make_node("ArgMax", ["scores"], ["label"], axis=1, keepdims=1),
+                helper.make_node("Cast", ["label"], ["output"], to=TensorProto.FLOAT),
+            ]
+        )
+        graph.output[0].type.tensor_type.shape.dim[1].dim_value = 1
+        model.graph.CopyFrom(graph)
+        onnx.checker.check_model(model)
+        onnx.save(model, staging / "classifier.onnx")
+
         linear = torch.nn.Linear(4, 2, bias=False).eval()
         with torch.no_grad():
             linear.weight.copy_(torch.from_numpy(weights.T.copy()))
@@ -49,8 +63,13 @@ def prepare(destination: Path) -> None:
                 "output_shape": [2],
                 "max_batch_size": 8,
             }
+        deployments["classifier"] = deployments["affine"] | {
+            "artifact": "classifier.onnx",
+            "output_contract": "class-index-v1",
+            "output_shape": [1],
+        }
         (staging / "models.json").write_text(json.dumps(deployments, indent=2) + "\n")
-        for filename in ("affine.onnx", "affine.pt2", "models.json"):
+        for filename in [spec["artifact"] for spec in deployments.values()] + ["models.json"]:
             (staging / filename).replace(destination / filename)
 
 

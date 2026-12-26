@@ -55,7 +55,7 @@ def open_registry(url: str, resources: AsyncExitStack) -> Engine:
             FROM registry_models LIMIT 0
         """)
         )
-        conn.execute(text("SELECT model, version FROM registry_versions LIMIT 0"))
+        conn.execute(text("SELECT model, version, archived FROM registry_versions LIMIT 0"))
     return engine
 
 
@@ -140,17 +140,22 @@ def register_version(model: Name, body: VersionRegistration, request: Request) -
 
 @router.get("/{model}/versions")
 def list_versions(
-    model: Name, request: Request, after: Name | None = None, limit: Limit = 100
+    model: Name,
+    request: Request,
+    after: Name | None = None,
+    limit: Limit = 100,
+    archived: bool = False,
 ) -> list[str]:
     with database(request).connect() as conn:
         if conn.scalar(text("SELECT 1 FROM registry_models WHERE name = :m"), {"m": model}) is None:
             raise APIError(404, "model_not_found", "Unknown model")
         rows = conn.scalars(
             text("""
-                SELECT version FROM registry_versions WHERE model = :m AND version > :after
+                SELECT version FROM registry_versions
+                WHERE model = :m AND archived = :archived AND version > :after
                 ORDER BY version LIMIT :lim
             """),
-            {"m": model, "after": after or "", "lim": limit},
+            {"m": model, "after": after or "", "lim": limit, "archived": archived},
         )
         return list(rows)
 
@@ -172,12 +177,64 @@ def get_version(model: Name, version: Name, request: Request) -> VersionRecord:
     )
 
 
+@router.get("/{model}/versions/{version}/compare/{other}")
+def compare_versions(model: Name, version: Name, other: Name, request: Request) -> dict:
+    left, right = (get_version(model, v, request).model_dump(mode="json") for v in (version, other))
+    return {key: [value, right[key]] for key, value in left.items() if value != right[key]}
+
+
+class RevisionCheck(BaseModel, extra="forbid"):
+    expected_revision: Annotated[int, Field(strict=True, ge=0)]
+
+
+class ArchiveChange(RevisionCheck):
+    archived: bool = Field(strict=True)
+
+
+@router.put("/{model}/versions/{version}/archive")
+def archive_version(model: Name, version: Name, body: ArchiveChange, request: Request) -> dict:
+    # Serialize with deployment edits and fence any concurrent cold load by revision.
+    with database(request).begin() as conn:
+        row = fetch(
+            conn,
+            """
+            SELECT m.revision, v.archived,
+                   v.version IN (m.active_version, m.fallback_version, m.candidate_version,
+                                 m.previous_stable_version) AS in_use
+            FROM registry_models m JOIN registry_versions v ON m.name = v.model
+            WHERE m.name = :m AND v.version = :v FOR UPDATE OF m, v
+        """,
+            m=model,
+            v=version,
+        )
+        if row is None:
+            raise APIError(404, "version_not_found", "Unknown model version")
+        revision = row["revision"]
+        if revision != body.expected_revision:
+            raise APIError(409, "revision_conflict", "Deployment revision changed")
+        if body.archived and row["in_use"]:
+            raise APIError(409, "version_in_use", "Version is a serving or rollback target")
+        if row["archived"] != body.archived:
+            conn.execute(
+                text("UPDATE registry_versions SET archived=:a WHERE model=:m AND version=:v"),
+                dict(a=body.archived, m=model, v=version),
+            )
+            conn.execute(
+                text("UPDATE registry_models SET revision=revision+1 WHERE name=:m"), {"m": model}
+            )
+            revision += 1
+    return {"version": version, "archived": body.archived, "revision": revision}
+
+
 class CanaryPolicy(BaseModel, extra="forbid", frozen=True):
     version: Name
     percent: int = Field(strict=True, ge=1, le=100)
     window_size: int = Field(default=100, strict=True, ge=2, le=1000)
     min_samples: int = Field(default=20, strict=True, ge=2)
     max_error_percent: float = Field(default=10.0, strict=True, ge=0, le=100, allow_inf_nan=False)
+    stable_error_percent: float | None = Field(
+        default=None, strict=True, ge=0, le=100, allow_inf_nan=False
+    )
     max_p95_ms: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -229,7 +286,9 @@ def evaluate(
     if len(samples) < policy.min_samples:
         return None
     summary = summarize(samples)
-    if summary.failures >= 2 and summary.error_percent > policy.max_error_percent:
+    baseline = policy.stable_error_percent
+    regression = baseline is not None and summary.error_percent >= baseline + 2
+    if summary.failures >= 2 and (regression or summary.error_percent > policy.max_error_percent):
         return "error_rate"
     limit = policy.max_p95_ms
     if (

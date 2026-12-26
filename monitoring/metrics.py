@@ -3,6 +3,8 @@
 from bisect import bisect_left
 from collections import Counter
 from itertools import accumulate
+from pathlib import Path
+from time import process_time
 
 SECONDS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60)
 
@@ -31,6 +33,8 @@ class Metrics:
         self.requests = Counter()
         self.executions = Counter()
         self.cache_rows = Counter(hit=0, miss=0, bypass=0)
+        self.cache_read_failures = Counter(timeout=0, error=0)
+        self.io_calls = Counter(registry=0, cache_read=0, cache_write=0)
         self.canary = Counter(success=0, failure=0)
         self.fallbacks = 0
         self.request_time = Histogram()
@@ -40,6 +44,9 @@ class Metrics:
     def render(self) -> str:
         # Only server-defined labels. Never include a URL, model name, tenant or request ID.
         lines = [
+            "# HELP gateway_process_cpu_seconds_total CPU time consumed by this worker.",
+            "# TYPE gateway_process_cpu_seconds_total counter",
+            f"gateway_process_cpu_seconds_total {process_time()}",
             "# HELP gateway_prediction_requests_total Requests by operation and status.",
             "# TYPE gateway_prediction_requests_total counter",
             *(
@@ -56,7 +63,32 @@ class Metrics:
             "# TYPE gateway_fallbacks_total counter",
             f"gateway_fallbacks_total {self.fallbacks}",
         ]
+        # Linux exposes both current and high-water resident memory in KiB.
+        try:
+            status = Path("/proc/self/status").read_bytes().splitlines()
+        except OSError:
+            status = ()
+        for line in status:
+            if line.startswith((b"VmRSS:", b"VmHWM:")):
+                key = "resident" if line.startswith(b"VmRSS:") else "peak_resident"
+                name = f"gateway_process_{key}_bytes"
+                lines.extend((f"# TYPE {name} gauge", f"{name} {int(line.split()[1]) * 1024}"))
+        lines.extend(
+            (
+                "# HELP gateway_io_calls_total Physical prediction lookups and cache operations.",
+                "# TYPE gateway_io_calls_total counter",
+                *(
+                    f'gateway_io_calls_total{{operation="{op}"}} {n}'
+                    for op, n in self.io_calls.items()
+                ),
+            )
+        )
         for name, counts, help_text in (
+            (
+                "cache_read_failures",
+                self.cache_read_failures,
+                "Logical cache reads that failed by cause.",
+            ),
             ("cache_rows", self.cache_rows, "Valid row lookups before deduplication."),
             ("canary_attempts", self.canary, "Fresh candidate outcomes before fallback."),
         ):

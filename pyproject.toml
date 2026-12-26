@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "inference-gateway"
-version = "0.1.0"
+version = "1.0.0"
 description = "An HTTP gateway for inference across heterogeneous model runtimes."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

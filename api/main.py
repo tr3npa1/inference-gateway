@@ -1,6 +1,7 @@
 """Gateway entry point, worker lifetime and prediction endpoints."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from math import prod
 from os import environ
@@ -60,7 +61,7 @@ class Readiness(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state = app.state
-    redis = cache = routing = llm = None
+    redis = cache = routing = lookups = llm = None
     settings = state.settings
     options = dict(
         batch_window_ms=settings.batch_window_ms,
@@ -80,6 +81,9 @@ async def lifespan(app: FastAPI):
                         await redis.ping()
         if settings.database_url:
             engine = open_registry(settings.database_url, resources)
+            # Match the five persistent DB connections. Keep model threads free during bursts.
+            lookups = ThreadPoolExecutor(max_workers=5, thread_name_prefix="registry")
+            resources.push_async_callback(asyncio.to_thread, lookups.shutdown, cancel_futures=True)
             routing = RegistryRouting(engine, settings.artifact_root, options)
         routes = load_deployments(settings.model_manifest, resources, **options)
         if settings.llm_model:
@@ -91,14 +95,15 @@ async def lifespan(app: FastAPI):
             )
         # Publish only after every configured resource has started successfully.
         state.redis, state.cache = redis, cache
-        state.routing, state.deployments, state.llm = routing, routes, llm
+        state.routing, state.lookups = routing, lookups
+        state.deployments, state.llm = routes, llm
         state.ready = True
         try:
             yield
         finally:
             state.ready = False
             state.deployments = {}
-            state.llm = state.routing = state.cache = state.redis = None
+            state.llm = state.routing = state.lookups = state.cache = state.redis = None
             # Stop all queues before waiting for the first worker to finish.
             for route in routes.values():
                 route.primary.stop_accepting()
@@ -251,7 +256,7 @@ def create_app() -> FastAPI:
     settings = Settings.model_validate(environ)
     app = FastAPI(
         title="Inference Gateway",
-        version="0.1.0",
+        version="1.0.0",
         lifespan=lifespan,
         # Own the server span and keep validation inputs and exception text out of telemetry.
         telemetry={"tracing": False, "logs": False},
